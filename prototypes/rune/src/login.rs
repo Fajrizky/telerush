@@ -200,6 +200,10 @@ impl Login {
                     self.toggle_diagnostics(tx);
                     return true;
                 }
+                if key.mods.shift && text.eq_ignore_ascii_case("v") {
+                    self.shortcut_paste_image(tx);
+                    return true;
+                }
                 if let Some(idx) = match text.as_str() {
                     "1" => Some(0),
                     "2" => Some(1),

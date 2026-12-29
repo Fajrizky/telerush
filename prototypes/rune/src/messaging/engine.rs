@@ -1084,7 +1084,12 @@ impl Engine {
                     self.dirty = true;
                 }
             }
-            Request::Attach { chat, path, photo } => {
+            Request::Attach {
+                chat,
+                path,
+                photo,
+                caption,
+            } => {
                 if !self.target(chat).is_some_and(|c| {
                     if photo {
                         c.row.can_photo
@@ -1095,7 +1100,7 @@ impl Engine {
                     self.warn("Cannot send this attachment to this chat.");
                     return;
                 }
-                match media::upload(&path, photo) {
+                match media::upload(&path, photo, &caption) {
                     Ok(content) => self.send(chat, content),
                     Err(note) => self.warn(note),
                 }

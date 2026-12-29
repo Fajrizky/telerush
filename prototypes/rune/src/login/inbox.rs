@@ -253,6 +253,85 @@ fn format_divider_date(ts: i64, now_ts: i64) -> String {
     }
 }
 
+fn open_in_player(path: &std::path::Path) -> bool {
+    if !is_safe_download_path(path) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn read_clipboard_image() -> Result<FileChoice, &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| "Couldn’t access temp folder.")?
+            .join(format!("telerush-paste-{}.png", now_unix()));
+        let script = r#"on run argv
+try
+    set pngData to the clipboard as «class PNGf»
+    set outPath to POSIX file (item 1 of argv)
+    set f to open for access outPath with write permission
+    set eof f to 0
+    write pngData to f
+    close access f
+    return "ok"
+on error
+    return ""
+end try
+end run"#;
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", script, "--"])
+            .arg(&tmp)
+            .output()
+            .map_err(|_| "Couldn’t read clipboard image.")?;
+        if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "ok" {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("No PNG image found on clipboard.");
+        }
+        let meta = std::fs::metadata(&tmp).map_err(|_| "Couldn’t inspect pasted image.")?;
+        if meta.len() == 0 || meta.len() > 10 * MIB {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("Pasted image must be up to 10 MiB.");
+        }
+        Ok(FileChoice {
+            path: tmp,
+            bytes: meta.len(),
+            photo: true,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Clipboard image paste is currently supported on macOS.")
+    }
+}
+
 fn reveal_in_finder(path: &std::path::Path) -> bool {
     if !is_safe_download_path(path) {
         return false;
@@ -1764,6 +1843,33 @@ impl Login {
         tx.scroll_into_view(message_key(chat, matches[next]));
     }
 
+    pub(super) fn shortcut_paste_image(&mut self, tx: &mut Tx) {
+        let chat = self.inbox().and_then(|i| i.selected);
+        if let Some(id) = chat {
+            self.paste_image_from_clipboard(id, tx);
+        }
+    }
+
+    fn paste_image_from_clipboard(&mut self, chat: i64, tx: &mut Tx) {
+        let Step::Ready(i) = &mut self.step else {
+            return;
+        };
+        if i.active(chat).is_none_or(|c| !c.can_photo) {
+            i.error = Some("This chat doesn’t allow photos.");
+            return;
+        }
+        match read_clipboard_image() {
+            Ok(choice) => {
+                i.error = None;
+                i.file = Some(choice);
+                tx.focus_when_shown("Send photo", true);
+            }
+            Err(note) => {
+                i.error = Some(note);
+            }
+        }
+    }
+
     fn attach(&mut self, chat: i64, photo: bool, tx: &mut Tx) {
         let Step::Ready(i) = &mut self.step else {
             return;
@@ -1777,10 +1883,13 @@ impl Login {
             return;
         }
         let Some(file) = i.file.take() else { return };
+        let caption = std::mem::take(&mut i.draft.text);
+        i.draft = TextEdit::default();
         self.request(Request::Attach {
             chat,
             path: file.path,
             photo,
+            caption,
         });
         tx.focus("Attach", true);
     }
@@ -2042,15 +2151,22 @@ mod tests {
                 });
                 frame(&mut rt);
                 assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+                rt.update(|s, _| {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.draft.text = "Nice photo".into();
+                    }
+                });
                 rt.click("Send photo");
                 assert!(matches!(
                     rx.try_recv(),
                     Ok(Command::Messaging(Request::Attach {
                         chat: 2,
                         photo: true,
+                        ref caption,
                         ..
-                    }))
+                    })) if caption == "Nice photo"
                 ));
+                assert!(rt.state.inbox().unwrap().draft.text.is_empty());
                 rt.update(|s, tx| s.attach(2, true, tx));
                 assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
             }
@@ -6679,6 +6795,15 @@ impl Style {
                     if let Some(saved_path) = file.saved_path.clone()
                         && is_safe_download_path(&saved_path)
                     {
+                        if matches!(file.label.as_ref(), "Voice" | "Video" | "Video note") {
+                            let player_path = saved_path.clone();
+                            saved_actions = saved_actions.child(
+                                self.button("Open in player", true, move |_, _| {
+                                    let _ = open_in_player(&player_path);
+                                })
+                                .key(format!("open-player-{chat}-{id}")),
+                            );
+                        }
                         saved_actions = saved_actions.child(
                             self.button("Reveal in Finder", true, move |_, _| {
                                 let _ = reveal_in_finder(&saved_path);
@@ -7089,6 +7214,14 @@ impl Style {
                 false,
                 i.choosing.is_none(),
                 move |s, _| s.pick(id),
+            ));
+        }
+        if c.can_photo {
+            actions = actions.child(self.button_with_key(
+                "paste-image-btn",
+                "Paste image",
+                true,
+                move |s, tx| s.paste_image_from_clipboard(id, tx),
             ));
         }
         if c.not_joined {

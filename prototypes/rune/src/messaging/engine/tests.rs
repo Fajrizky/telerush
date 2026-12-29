@@ -146,6 +146,7 @@ fn read_typing_and_send_require_explicit_valid_targets() {
         chat: 1,
         path: "missing".into(),
         photo: true,
+        caption: String::new(),
     });
     assert!(e.take_requests().is_empty());
     e.request(Request::Read {

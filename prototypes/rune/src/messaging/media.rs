@@ -91,6 +91,30 @@ pub(super) fn attachment(content: &Value) -> Option<Attachment> {
                 .and_then(|s| sanitize_text_field(s, 80));
             ("Document", &doc["document"], name, mime, None)
         }
+        "messageVoiceNote" => {
+            let vn = &content["voice_note"];
+            let mime = vn["mime_type"]
+                .as_str()
+                .and_then(|s| sanitize_text_field(s, 80));
+            ("Voice", &vn["voice"], None, mime, None)
+        }
+        "messageVideo" => {
+            let vid = &content["video"];
+            let name = vid["file_name"].as_str().and_then(sanitize_file_name);
+            let mime = vid["mime_type"]
+                .as_str()
+                .and_then(|s| sanitize_text_field(s, 80));
+            let w = u32::try_from(vid["width"].as_u64().unwrap_or_default()).unwrap_or(0);
+            let h = u32::try_from(vid["height"].as_u64().unwrap_or_default()).unwrap_or(0);
+            let dims = (w > 0 && h > 0).then_some((w, h));
+            ("Video", &vid["video"], name, mime, dims)
+        }
+        "messageVideoNote" => {
+            let vn = &content["video_note"];
+            let len = u32::try_from(vn["length"].as_u64().unwrap_or_default()).unwrap_or(0);
+            let dims = (len > 0).then_some((len, len));
+            ("Video note", &vn["video"], None, None, dims)
+        }
         _ => return None,
     };
     let size = size(file).unwrap_or_default();
@@ -150,14 +174,20 @@ fn regular(path: &Path) -> Option<(File, u64)> {
         .then_some((file, meta.len()))
 }
 
-pub(super) fn upload(path: &Path, photo: bool) -> Result<Value, &'static str> {
+pub(super) fn upload(path: &Path, photo: bool, caption: &str) -> Result<Value, &'static str> {
     let (mut file, len) = regular(path).ok_or(INVALID)?;
     let local = json!({"@type":"inputFileLocal", "path":path.to_str().ok_or(INVALID)?});
+    let caption_val = (!caption.trim().is_empty())
+        .then(|| json!({"@type":"formattedText","text":caption,"entities":[]}));
     if !photo {
-        return Ok(json!({
+        let mut msg = json!({
             "@type":"inputMessageDocument",
             "document":{"@type":"inputDocument", "document":local, "disable_content_type_detection":true}
-        }));
+        });
+        if let Some(c) = caption_val {
+            msg["caption"] = c;
+        }
+        return Ok(msg);
     }
     let mut header = [0; 16];
     if len > 10 * 1024 * 1024 || file.read_exact(&mut header).is_err() {
@@ -172,10 +202,14 @@ pub(super) fn upload(path: &Path, photo: bool) -> Result<Value, &'static str> {
     if !valid {
         return Err(IMAGE);
     }
-    Ok(json!({
+    let mut msg = json!({
         "@type":"inputMessagePhoto",
         "photo":{"@type":"inputPhoto", "photo":local, "added_sticker_file_ids":[], "width":0, "height":0}
-    }))
+    });
+    if let Some(c) = caption_val {
+        msg["caption"] = c;
+    }
+    Ok(msg)
 }
 
 fn export(home: &Path, file: &Value) -> Option<PathBuf> {
@@ -407,7 +441,80 @@ pub fn load_image_preview(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8
         let _ = std::fs::remove_file(&tmp);
         decoded
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).ok()?;
+        let tmp =
+            std::env::temp_dir().join(format!("telerush-thumb-{}.bmp", u64::from_ne_bytes(rand)));
+        let max_dim = max_dim.clamp(32, 1024);
+        let resize = format!("{max_dim}x{max_dim}>");
+        let converted = std::process::Command::new("convert")
+            .arg(path)
+            .args(["-resize", &resize])
+            .arg(&tmp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            || std::process::Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-i"])
+                .arg(path)
+                .args([
+                    "-vf",
+                    &format!("scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"),
+                ])
+                .arg(&tmp)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        let decoded = if converted {
+            std::fs::read(&tmp).ok().and_then(|b| decode_bmp_rgba(&b))
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&tmp);
+        decoded
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).ok()?;
+        let tmp =
+            std::env::temp_dir().join(format!("telerush-thumb-{}.bmp", u64::from_ne_bytes(rand)));
+        let max_dim = max_dim.clamp(32, 1024);
+        let script = r#"
+Add-Type -AssemblyName System.Drawing
+$img = [System.Drawing.Image]::FromFile($env:TR_SRC)
+$max = [int]$env:TR_MAX
+$scale = [Math]::Min(1.0, [Math]::Min($max / $img.Width, $max / $img.Height))
+$w = [Math]::Max(1, [int]($img.Width * $scale))
+$h = [Math]::Max(1, [int]($img.Height * $scale))
+$bmp = New-Object System.Drawing.Bitmap $w, $h
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.DrawImage($img, 0, 0, $w, $h)
+$bmp.Save($env:TR_DST, [System.Drawing.Imaging.ImageFormat]::Bmp)
+$g.Dispose(); $bmp.Dispose(); $img.Dispose()
+"#;
+        let ok = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("TR_SRC", path)
+            .env("TR_DST", &tmp)
+            .env("TR_MAX", max_dim.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let decoded = if ok {
+            std::fs::read(&tmp).ok().and_then(|b| decode_bmp_rgba(&b))
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&tmp);
+        decoded
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = max_dim;
         None
@@ -459,6 +566,20 @@ mod tests {
         photo["is_secret"] = json!(true);
         assert!(attachment(&photo).is_none());
         assert!(attachment(&json!({"@type":"messageVideo"})).is_none());
+        let voice = attachment(&json!({
+            "@type":"messageVoiceNote",
+            "voice_note":{"mime_type":"audio/ogg","voice":{"id":9,"size":1024,"local":{"can_be_downloaded":true}}}
+        }))
+        .expect("voice attachment");
+        assert_eq!(voice.label.as_ref(), "Voice");
+        assert_eq!(voice.file_id, 9);
+        let video = attachment(&json!({
+            "@type":"messageVideo",
+            "video":{"file_name":"clip.mp4","mime_type":"video/mp4","width":640,"height":360,"video":{"id":10,"size":2048,"local":{"can_be_downloaded":true}}}
+        }))
+        .expect("video attachment");
+        assert_eq!(video.label.as_ref(), "Video");
+        assert_eq!(video.dimensions, Some((640, 360)));
     }
 
     #[test]
@@ -466,19 +587,21 @@ mod tests {
         sandbox(|home| {
             let path = home.join("test.PNG");
             fs::write(&path, b"definitely not a PNG").unwrap();
-            assert!(upload(&path, true).is_err());
-            let doc = upload(&path, false).unwrap();
+            assert!(upload(&path, true, "").is_err());
+            let doc = upload(&path, false, "doc caption").unwrap();
             assert_eq!(doc["document"]["@type"], "inputDocument");
             assert_eq!(doc["document"]["document"]["@type"], "inputFileLocal");
+            assert_eq!(doc["caption"]["text"], "doc caption");
             fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
-            let photo = upload(&path, true).unwrap();
+            let photo = upload(&path, true, "").unwrap();
             assert_eq!(photo["photo"]["@type"], "inputPhoto");
             assert_eq!(photo["photo"]["photo"]["@type"], "inputFileLocal");
+            assert!(photo["caption"].is_null());
             symlink(&path, home.join("link")).unwrap();
-            assert!(upload(&home.join("link"), false).is_err());
-            assert!(upload(home, false).is_err());
+            assert!(upload(&home.join("link"), false, "").is_err());
+            assert!(upload(home, false, "").is_err());
             File::create(&path).unwrap().set_len(LIMIT + 1).unwrap();
-            assert!(upload(&path, false).is_err());
+            assert!(upload(&path, false, "").is_err());
         });
     }
 
@@ -489,13 +612,13 @@ mod tests {
             fs::write(&path, [0xff, 0xd8, 0xff]).unwrap();
             let f = OpenOptions::new().write(true).open(&path).unwrap();
             f.set_len(10 * 1024 * 1024).unwrap();
-            assert!(upload(&path, true).is_ok());
+            assert!(upload(&path, true, "").is_ok());
             f.set_len(10 * 1024 * 1024 + 1).unwrap();
-            assert!(upload(&path, true).is_err());
+            assert!(upload(&path, true, "").is_err());
             f.set_len(LIMIT).unwrap();
-            assert!(upload(&path, false).is_ok());
+            assert!(upload(&path, false, "").is_ok());
             f.set_len(LIMIT + 1).unwrap();
-            assert!(upload(&path, false).is_err());
+            assert!(upload(&path, false, "").is_err());
         });
     }
 

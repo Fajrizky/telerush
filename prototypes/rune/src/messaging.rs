@@ -102,6 +102,7 @@ pub enum Request {
         chat: i64,
         path: PathBuf,
         photo: bool,
+        caption: String,
     },
     Download {
         chat: i64,
