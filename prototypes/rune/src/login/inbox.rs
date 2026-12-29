@@ -17,9 +17,9 @@ use std::{
 use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
-    Attachment, Chat, ChatKind, ConnectionState, ContactHit, EntityKind, ForumTopic, Message,
-    Preview, ReplyInfo, Request, RichMedia, Snapshot, TextEntity, Transfer, is_safe_download_path,
-    load_image_preview, read_text_preview,
+    Attachment, Chat, ChatKind, ConnectionState, EntityKind, ForumTopic, Message, Preview,
+    ReplyInfo, Request, RichMedia, Snapshot, Transfer, is_safe_download_path, load_image_preview,
+    read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1929,6 +1929,7 @@ mod tests {
     use rune::{Env, KeyEvent, Runtime};
     use std::sync::mpsc::{Receiver, TryRecvError};
     use telerush_rune::messaging::Attachment;
+    use telerush_rune::messaging::{ContactHit, TextEntity};
 
     fn frame(rt: &mut Runtime<Login>) {
         rt.frame(0.016);
