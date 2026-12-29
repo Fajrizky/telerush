@@ -101,6 +101,7 @@ pub(super) struct Inbox {
     deleting_message: Option<(i64, i64)>,
     replying_to: Option<(i64, ReplyInfo)>,
     forwarding: Option<(i64, i64, Arc<str>)>,
+    global_search_open: bool,
     confirm_url: Option<String>,
     info_open: bool,
     viewer_copied: bool,
@@ -3869,6 +3870,36 @@ mod tests {
             })) if emoji == "👍"
         ));
     }
+
+    #[test]
+    fn global_message_search_toggles_and_opens_hit_chat() {
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
+        rt.click("global-search-toggle");
+        frame(&mut rt);
+        assert!(rt.find("global-search-results").is_some());
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.search.text = "needle".into();
+                i.snapshot.global_search_results = vec![telerush_rune::messaging::SearchHit {
+                    chat_id: 1,
+                    chat_title: "Sample".into(),
+                    message_id: 42,
+                    sender: "Sam".into(),
+                    snippet: "Found needle".into(),
+                    date: 0,
+                }];
+            }
+        });
+        frame(&mut rt);
+        rt.click("gsearch-1-42");
+        frame(&mut rt);
+        assert!(rt.find("global-search-results").is_none());
+        assert_eq!(rt.state.inbox().unwrap().selected, Some(1));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
+    }
 }
 
 impl Inbox {
@@ -4556,12 +4587,19 @@ impl Style {
         .on_submit(|s: &mut Login, tx| {
             if let Some(i) = s.inbox()
                 && !i.search.is_composing()
-                && !i.search.text.trim().is_empty()
-                && let Some(&first_idx) = i.filtered_chat_indices().first()
-                && let Some(c) = i.snapshot.chats.get(first_idx)
             {
-                let id = c.id;
-                s.select(Some(id), tx);
+                let query = i.search.text.trim().to_owned();
+                if query.is_empty() {
+                    return;
+                }
+                if i.global_search_open {
+                    s.request(Request::GlobalSearch(query));
+                } else if let Some(&first_idx) = i.filtered_chat_indices().first()
+                    && let Some(c) = i.snapshot.chats.get(first_idx)
+                {
+                    let id = c.id;
+                    s.select(Some(id), tx);
+                }
             }
         });
         let mut search_box = row()
@@ -4607,8 +4645,36 @@ impl Style {
             .w_full()
             .px(12.0)
             .pb(6.0)
+            .gap(6.0)
             .center_y()
-            .child(search_box);
+            .child(row().grow(1.0).shrink().child(search_box))
+            .child(self.button_with_key(
+                "global-search-toggle",
+                if inbox.global_search_open {
+                    "Chats"
+                } else {
+                    "Messages"
+                },
+                true,
+                |s, tx| {
+                    let closing = if let Step::Ready(i) = &mut s.step {
+                        i.global_search_open = !i.global_search_open;
+                        tx.focus("search-chats", true);
+                        !i.global_search_open
+                    } else {
+                        false
+                    };
+                    if closing {
+                        s.request(Request::ClearGlobalSearch);
+                    } else if let Some(q) = s
+                        .inbox()
+                        .map(|i| i.search.text.trim().to_owned())
+                        .filter(|q| !q.is_empty())
+                    {
+                        s.request(Request::GlobalSearch(q));
+                    }
+                },
+            ));
         let total = snapshot.chats.len();
         let shown = filtered_indices.len();
         let filtered_active = query_active || inbox.folder != Folder::All;
@@ -4716,11 +4782,77 @@ impl Style {
             .fill(Color::srgb(self.side))
             .child(header_row);
         if !inbox.account_open {
-            list_col = list_col
-                .child(search_row)
-                .child(tools_row)
-                .child(self.hline())
-                .child(
+            list_col = list_col.child(search_row);
+            if inbox.global_search_open {
+                let mut results = col()
+                    .key("global-search-results")
+                    .grow(1.0)
+                    .min_h(96.0)
+                    .w_full()
+                    .px(12.0)
+                    .py(6.0)
+                    .gap(4.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    });
+                if snapshot.searching_global {
+                    results = results.child(self.hint("Searching messages…").key("gsearch-status"));
+                } else if snapshot.global_search_results.is_empty() {
+                    results = results.child(
+                        self.hint("Press Enter to search messages across all chats.")
+                            .key("gsearch-status"),
+                    );
+                } else {
+                    for hit in &snapshot.global_search_results {
+                        let chat_id = hit.chat_id;
+                        results = results.child(
+                            col()
+                                .key(format!("gsearch-{}-{}", hit.chat_id, hit.message_id))
+                                .role("button")
+                                .label(format!(
+                                    "{}: {}",
+                                    plain_name(&hit.chat_title),
+                                    plain_name(&hit.snippet)
+                                ))
+                                .w_full()
+                                .px(10.0)
+                                .py(8.0)
+                                .gap(2.0)
+                                .radius(8.0)
+                                .fill(Color::srgb(self.paper))
+                                .border(1.0, Color::srgb(self.divider))
+                                .focusable(true)
+                                .press_on_return()
+                                .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                                .on_press(move |s: &mut Login, tx: &mut Tx| {
+                                    if let Step::Ready(i) = &mut s.step {
+                                        i.global_search_open = false;
+                                    }
+                                    s.select(Some(chat_id), tx);
+                                })
+                                .child(
+                                    self.copy(plain_name(&hit.chat_title), 13.0, 600.0, self.teal)
+                                        .truncate(),
+                                )
+                                .child(
+                                    self.copy(
+                                        format!(
+                                            "{}: {}",
+                                            plain_name(&hit.sender),
+                                            plain_name(&hit.snippet)
+                                        ),
+                                        13.0,
+                                        400.0,
+                                        self.ink,
+                                    )
+                                    .truncate(),
+                                ),
+                        );
+                    }
+                }
+                list_col = list_col.child(self.hline()).child(results);
+            } else {
+                list_col = list_col.child(tools_row).child(self.hline()).child(
                     col()
                         .key("chat-list")
                         .grow(1.0)
@@ -4731,6 +4863,7 @@ impl Style {
                         })
                         .child(list),
                 );
+            }
             if filtered_rc.is_empty() && query_active {
                 list_col = list_col.child(
                     self.hint("No matching chats.")

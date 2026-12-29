@@ -1,6 +1,6 @@
 use super::{
-    Chat, ChatKind, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo, Request, Snapshot,
-    media, notifications::Alerts,
+    Chat, ChatKind, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo, Request, SearchHit,
+    Snapshot, media, notifications::Alerts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -224,6 +224,8 @@ pub(crate) struct Engine {
     topics_offset: (i64, i64, i64),
     pinned_message: Option<PinnedMessage>,
     pinned_req: Option<String>,
+    global_search_req: Option<String>,
+    global_search_results: Vec<SearchHit>,
     messages: BTreeMap<i64, Entry>,
     history: Option<History>,
     older: bool,
@@ -789,6 +791,32 @@ impl Engine {
                     );
                 }
             }
+            Request::GlobalSearch(query) => {
+                let trimmed = query.trim();
+                if trimmed.is_empty() {
+                    self.global_search_req = None;
+                    self.global_search_results.clear();
+                    self.dirty = true;
+                } else {
+                    let tag = self.queue(
+                        "gsearch",
+                        json!({
+                            "@type":"searchMessages",
+                            "chat_list":{"@type":"chatListMain"},
+                            "query":trimmed,
+                            "offset":"",
+                            "limit":30
+                        }),
+                    );
+                    self.global_search_req = Some(tag);
+                    self.dirty = true;
+                }
+            }
+            Request::ClearGlobalSearch => {
+                self.global_search_req = None;
+                self.global_search_results.clear();
+                self.dirty = true;
+            }
             Request::Notifications(enabled) => {
                 if let Err(note) = self.alerts.set_enabled(enabled) {
                     self.warn(note);
@@ -1075,6 +1103,49 @@ impl Engine {
                 } else {
                     self.warn("Could not load more chats. Try again.");
                 }
+            }
+            self.dirty = true;
+        } else if self.global_search_req.as_deref() == Some(tag) {
+            self.global_search_req = None;
+            self.global_search_results.clear();
+            if kind(v) == "foundMessages" {
+                for raw in list(&v["messages"]) {
+                    let chat_id = number(&raw["chat_id"]);
+                    let message_id = number(&raw["id"]);
+                    if chat_id == 0 || message_id == 0 {
+                        continue;
+                    }
+                    let chat_title = self
+                        .chats
+                        .get(&chat_id)
+                        .map(|c| c.row.title.clone())
+                        .unwrap_or_else(|| "Chat".into());
+                    let user_id = number(&raw["sender_id"]["user_id"]);
+                    let sender = if raw["is_outgoing"] == true {
+                        "You".into()
+                    } else {
+                        self.users
+                            .get(&user_id)
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| chat_title.clone())
+                    };
+                    let snippet: String = text(&raw["content"])
+                        .replace('\n', " ")
+                        .chars()
+                        .take(100)
+                        .collect();
+                    self.global_search_results.push(SearchHit {
+                        chat_id,
+                        chat_title,
+                        message_id,
+                        sender,
+                        snippet: snippet.into(),
+                        date: number(&raw["date"]),
+                    });
+                }
+            } else if kind(v) == "error" {
+                self.warn("Could not search messages. Try again.");
             }
             self.dirty = true;
         } else if self.pinned_req.as_deref() == Some(tag) {
@@ -1470,6 +1541,8 @@ impl Engine {
             loading_topics: self.topics_loading.is_some(),
             more_topics: self.more_topics,
             pinned_message: self.pinned_message.clone(),
+            global_search_results: self.global_search_results.clone(),
+            searching_global: self.global_search_req.is_some(),
             messages,
             loading_chats: self.loading.is_some(),
             loading_history: self.history.is_some(),

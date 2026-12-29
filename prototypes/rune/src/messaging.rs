@@ -61,6 +61,8 @@ pub enum Request {
         emoji: String,
         add: bool,
     },
+    GlobalSearch(String),
+    ClearGlobalSearch,
     Typing(i64),
     Read {
         chat: i64,
@@ -117,6 +119,16 @@ pub struct PinnedMessage {
     pub snippet: Arc<str>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchHit {
+    pub chat_id: i64,
+    pub chat_title: Arc<str>,
+    pub message_id: i64,
+    pub sender: Arc<str>,
+    pub snippet: Arc<str>,
+    pub date: i64,
+}
+
 #[derive(Default, Clone)]
 pub struct Snapshot {
     pub chats: Vec<Chat>,
@@ -127,6 +139,8 @@ pub struct Snapshot {
     pub loading_topics: bool,
     pub more_topics: bool,
     pub pinned_message: Option<PinnedMessage>,
+    pub global_search_results: Vec<SearchHit>,
+    pub searching_global: bool,
     pub messages: Vec<Message>,
     pub loading_chats: bool,
     pub loading_history: bool,

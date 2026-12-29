@@ -646,3 +646,32 @@ fn message_reactions_parse_update_and_toggle() {
     e.published = None;
     assert_eq!(e.snapshot().unwrap().messages[0].reactions[0].count, 2);
 }
+
+#[test]
+fn global_search_queries_tdlib_and_populates_hits() {
+    let mut e = Engine::default();
+    e.update(&chat(1, 20));
+    e.request(Request::GlobalSearch("needle".into()));
+    let req = take(&mut e, "searchMessages");
+    assert_eq!(req["query"], "needle");
+    e.update(&json!({
+        "@type":"foundMessages","@extra":req["@extra"],
+        "messages":[{
+            "@type":"message","chat_id":1,"id":42,"date":1234,"is_outgoing":false,
+            "sender_id":{"@type":"messageSenderUser","user_id":10},
+            "content":{"@type":"messageText","text":{"text":"Found needle here"}}
+        }]
+    }));
+    let s = e.snapshot().unwrap();
+    assert!(!s.searching_global);
+    assert_eq!(s.global_search_results.len(), 1);
+    assert_eq!(s.global_search_results[0].message_id, 42);
+    assert_eq!(
+        s.global_search_results[0].snippet.as_ref(),
+        "Found needle here"
+    );
+
+    e.request(Request::ClearGlobalSearch);
+    e.published = None;
+    assert!(e.snapshot().unwrap().global_search_results.is_empty());
+}
