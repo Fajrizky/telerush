@@ -8,12 +8,12 @@
 
 **Calm speed for Telegram on macOS.**
 
-An unofficial, lightweight native macOS client for Telegram, built to stay easy on RAM and easy on the eyes.
+An unofficial, lightweight native client for Telegram — *read like a transcript, run like native*.
 
-We are testing four native Apple Silicon prototypes side by side. The leading build (Rust + Rune + TDLib) opens a 100,000-message chat demo in **58 MiB** of RAM.
+We test four native Apple Silicon prototypes side by side against the same synthetic history. The leading build (Rust + Rune + TDLib) opens a 100,000-message chat demo at a **58 MiB** median physical footprint across 176 launches.
 
 [![Status: early alpha](https://img.shields.io/badge/status-early%20alpha-505D5C?style=flat-square)](#status-and-license)
-[![Platform: macOS Apple Silicon](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Apple%20Silicon-00695F?style=flat-square)](#quick-start)
+[![Platform: macOS · Linux · Windows](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-00695F?style=flat-square)](#status-and-license)
 [![TDLib: 1.8.72](https://img.shields.io/badge/TDLib-1.8.72-00695F?style=flat-square)](native/tdlib/README.md)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-505D5C?style=flat-square)](LICENSE)
 
@@ -106,19 +106,20 @@ Here is how Rune arranges its three-pane window on macOS:
 
 | Area | What you get in Rune |
 | --- | --- |
-| Navigation and search | Slim folder rail (`All`, `Unread`, `Pinned`, `Drafts`, plus `Archived` in demo or `Muted` in live), live chat search, chat sorting, and in-chat message search (`Find`). |
-| Reading and messaging | Drag-select copying, inline code and fenced code blocks, per-chat drafts, and in-place Edit and Delete for your own messages. |
-| Files and safety | Chat Info with shared files, drag-and-drop attachments, an in-app Attachment Viewer with safe 16 KiB text previews, and a confirmation prompt before opening any web link. |
-| Settings and diagnostics | Local Settings (`~/Library/Application Support/TeleRush/settings.json`) for appearance, text size, density, sidebar width, and send shortcut, plus the on-demand Resources & Diagnostics panel (`Cmd+Shift+D`). |
+| Navigation and discovery | Slim folder rail (`All`, `Unread`, `Pinned`, `Drafts`, `Muted`, `Archived`), chat search, global message search across chats, **New chat** search by contact or `@username`, **Saved Messages** shortcut, sorting, connection state banner, online/last-seen status, and right-click context menus (pin, mute, unread, archive, clear draft, copy name). |
+| Reading and messaging | Private chats, Groups, read-only Channels, and Supergroup Forum Topics (per-topic draft isolation). Drag-select copying, TDLib rich text entities (bold, italic, monospace code, preformatted blocks, spoiler, links, mentions), markdown formatting on send, reply/quote, forward picker, quick emoji reactions, pinned message banner, jump-to-message with highlight, interactive poll voting, pin/unpin message, in-place Edit and Delete, Join/Leave chat, server draft sync, and right-click bubble menus. |
+| Files, media, and safety | Chat Info with shared files, photo/document uploads with captions, drag-and-drop attachments, clipboard image paste (`Cmd+Shift+V` on macOS), inline photo thumbnails and image viewer (BMP + OS fallback converters on macOS, Linux, and Windows), Voice/Video/Video note/Sticker cards with downloads and **Open in player**, safe 16 KiB text previews, and a confirmation prompt before opening any web link. |
+| Settings and diagnostics | Local Settings (`~/Library/Application Support/TeleRush/settings.json` on macOS) for appearance, text size, density, sidebar width, and send shortcut, plus the on-demand Resources & Diagnostics panel (`Cmd+Shift+D`). |
 
 ### Keyboard shortcuts
 
 | Shortcut | What it does |
 | --- | --- |
-| `Cmd+1` to `Cmd+5` | Switch sidebar folders |
+| `Cmd+1` to `Cmd+6` | Switch sidebar folders (`All`, `Unread`, `Pinned`, `Drafts`, `Muted`, `Archived`) |
 | `Alt+Up` / `Alt+Down` | Move to the previous or next chat in the filtered list |
 | `Cmd+K` | Focus chat search (switches back to sidebar on narrow windows) |
 | `Cmd+F` | Open and focus in-chat message search |
+| `Cmd+Shift+V` | Stage a PNG image from the clipboard for sending (macOS) |
 | `Cmd+,` | Open Settings |
 | `Cmd+Shift+D` | Toggle Resources & Diagnostics |
 | `Escape` | Close the open dialog, viewer, confirmation, Settings, or Diagnostics |
@@ -175,7 +176,7 @@ Closing the window keeps your session ready for next time. Logging out only conf
 
 Try **Saved Messages** first for a safe private test. Double-check the chat title before sending, then check your phone to confirm the message arrived. Close the window, reopen with `--login`, and click **Connect** to test session restore.
 
-The inbox covers your main list of private chats and regular groups. Channels and secret chats are not supported in this build. Use the history controls to load older messages or jump back to the latest ones. A gap in local history does not mean Telegram deleted anything.
+The live inbox supports private chats, regular groups, read-only broadcast channels, supergroup forum topics, and archived chats (`chatListArchive`). Secret chats are not supported. Use the history controls to load older messages, jump to a specific pinned/quoted/search message, or return to the latest messages. A gap in local history does not mean Telegram deleted anything.
 
 Read receipts only fire for incoming messages visible on screen when the Rune window regains focus. Scrolling while the window stays focused does not send a read receipt right now (details in [PRIVACY.md](PRIVACY.md)).
 
@@ -244,6 +245,12 @@ Check [ROADMAP.md](ROADMAP.md) for the full plan, [CONTRIBUTING.md](CONTRIBUTING
 
 ## Status and license
 
-TeleRush is still an early work in progress, so there is no public installer or notarized Mac download yet. For now, you build and run it locally on Apple Silicon. When we package a local test build (`TeleRush.app`, bundle ID `io.github.fajrizky.telerush`), it is only ad-hoc signed for personal testing and has not been signed with a Developer ID or notarized by Apple.
+TeleRush is an early alpha, experimental project. GitHub Releases bundle artifacts across three platforms:
 
-The project lives at `Fajrizky/telerush` and is open source under the [Apache-2.0](LICENSE) license. One quick heads-up: if you plan to ship the Slint prototype yourself, check [prototypes/slint/README.md](prototypes/slint/README.md) first because Slint has its own licensing rules.
+- **macOS (Apple Silicon, primary benchmarked platform):** `TeleRush-<tag>-arm64.dmg` and `TeleRush-<tag>-arm64.zip` containing `TeleRush.app` (`io.github.fajrizky.telerush`). Builds are ad-hoc signed for personal testing — not Developer ID signed or notarized by Apple.
+- **Linux (`x86_64`, early/experimental):** `TeleRush-<tag>-linux-x86_64.tar.gz` (`telerush-rune` + `libtdjson.so`).
+- **Windows (`x86_64`, early/experimental):** `TeleRush-<tag>-windows-x86_64.zip` (`telerush-rune.exe` + `tdjson.dll`).
+
+Checksums are published alongside each release in `SHA256SUMS`. You can also build locally from source with the offline commands above. Note that Linux and Windows builds have not yet been benchmarked or tested against live sessions to the same depth as Apple Silicon macOS.
+
+The project lives at `Fajrizky/telerush` and is open source under the [Apache-2.0](LICENSE) license. If you plan to ship the Slint prototype yourself, check [prototypes/slint/README.md](prototypes/slint/README.md) first because Slint has its own licensing rules.
