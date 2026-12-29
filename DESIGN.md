@@ -19,7 +19,7 @@ The four macOS demos use synthetic chats and keep sends in memory. Rune has a se
 
 ## Color
 
-Follow macOS appearance. Each cell lists foreground on background. Teal identifies the current chat, keyboard focus and the enabled Send action. Keep the rest neutral so attention stays on the text.
+Follow macOS appearance. Each cell lists foreground on background. Teal identifies the current chat, keyboard focus and the enabled Send action. Keep the rest neutral so attention stays on the text. See [BRANDING.md](BRANDING.md) for the named color tokens and official *The Swift Transcript* icon and wordmark specifications.
 
 | Use | Light | Dark |
 | --- | --- | --- |

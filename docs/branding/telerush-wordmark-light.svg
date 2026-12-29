@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 120" width="560" height="120" role="img" aria-labelledby="telerush-wm-light-title">
+  <title id="telerush-wm-light-title">TeleRush Wordmark (Light Mode)</title>
+  <defs>
+    <linearGradient id="icon-bg-light" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151B1B" />
+      <stop offset="100%" stop-color="#183D38" />
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle Icon Mark (The Swift Transcript) -->
+  <g transform="translate(12, 12)">
+    <rect x="0" y="0" width="96" height="96" rx="22" ry="22" fill="url(#icon-bg-light)" />
+    <rect x="1.5" y="1.5" width="93" height="93" rx="20.5" ry="20.5" fill="none" stroke="#71DECB" stroke-opacity="0.22" stroke-width="1.5" />
+    <g transform="scale(0.09375)">
+      <polygon points="180,450 850,185 786,296 180,536" fill="#71DECB" />
+      <path d="M356,508 L720,364 L656,478 L464,554 L464,794 L356,836 Z" fill="#F1F5F4" />
+    </g>
+  </g>
+
+  <!-- Dual-Tone Wordmark -->
+  <text x="132" y="76" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="60" font-weight="600" letter-spacing="-0.02em">
+    <tspan fill="#192322">Tele</tspan><tspan fill="#00695F">Rush</tspan>
+  </text>
+</svg>

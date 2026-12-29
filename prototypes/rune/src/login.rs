@@ -1,12 +1,13 @@
 use qrcode::QrCode;
 use rune::{
-    AppSpec, Color, Cx, El, Key, ScrollSpec, Shape, TextEdit, TextStyle, Tx, canvas, col, el, row,
-    text, text_input,
+    AppSpec, Color, Cx, El, Key, ScrollSpec, Shape, Span, TextEdit, TextStyle, Tx, canvas, col, el,
+    rich, row, text, text_input,
 };
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use telerush_rune::auth::{self, Command, Event};
+use telerush_rune::icons;
 use telerush_rune::settings::{
     AppConfig, Appearance, Density, SendShortcut, SidebarWidth, TextScale,
 };
@@ -443,11 +444,21 @@ fn view(s: &Login, cx: &mut Cx<Login>) -> El {
             "Quit TeleRush and reopen it to try again. Check Devices in Telegram to manage active sessions.",
         ),
     };
+    let brand = row()
+        .key("brand")
+        .center_y()
+        .gap(10.0 * scale)
+        .child(icons::render_brand_mark(28.0 * scale))
+        .child(
+            rich("TeleRush", vec![Span::new(4, 8).color(Color::srgb(teal))])
+                .font(TextStyle::new(18.0 * scale, 600.0))
+                .color(Color::srgb(ink)),
+        );
     let mut panel = col()
         .w_full()
         .max_w(380.0)
         .gap(if compact { 10.0 } else { 16.0 })
-        .child(copy("TeleRush", 14.0, 19.0, 600.0, teal))
+        .child(brand)
         .child(copy(title, 23.0, 30.0, 650.0, ink))
         .child(copy(description, 15.0, 21.0, 400.0, ink).live_region(rune::LiveRegion::Polite));
     let mut actions = row().key("actions").w_full().gap(12.0).flex_wrap();

@@ -29,6 +29,8 @@ TDLIB = "libtdjson.1.8.72.dylib"
 BUNDLE_ID = "io.github.fajrizky.telerush"
 BUILD_BINARY = "telerush-rune"
 EXECUTABLE = "TeleRush"
+ICON_NAME = "AppIcon"
+DEFAULT_ICON = ROOT / "docs/branding/AppIcon.icns"
 
 
 def run(args, *, env=None, cwd=None):
@@ -292,6 +294,17 @@ def license_files(directory):
     return sorted(files)
 
 
+def validate_icon(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Invalid app icon: {path}")
+    with path.open("rb") as stream:
+        header = stream.read(4)
+    if header != b"icns":
+        raise ValueError(f"Invalid .icns header in app icon: {path}")
+    return path
+
+
 def info_plist(min_os=None):
     target_os = MIN_OS if min_os is None else min_os
     parse_version(target_os)
@@ -300,6 +313,7 @@ def info_plist(min_os=None):
         "CFBundleName": "TeleRush",
         "CFBundleDisplayName": "TeleRush",
         "CFBundleExecutable": EXECUTABLE,
+        "CFBundleIconFile": ICON_NAME,
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "0.1.0",
         "CFBundleVersion": "1",
@@ -375,6 +389,7 @@ def qa_app(app, *, min_os=None):
         if metadata.get(key) != value:
             raise ValueError(f"Unexpected Info.plist value: {key}")
     license_files(app / "Contents/Resources/Licenses")
+    validate_icon(app / "Contents/Resources" / f"{ICON_NAME}.icns")
     frameworks = app / "Contents/Frameworks"
     if not (frameworks / TDLIB).is_file():
         raise ValueError("Missing fixed TDLib loader filename")
@@ -433,6 +448,7 @@ def package(args):
     tdlib = Path(args.tdlib).resolve(strict=True)
     licenses = Path(args.licenses).absolute()
     files = license_files(licenses)
+    icon = validate_icon(Path(getattr(args, "icon", None) or DEFAULT_ICON).absolute())
     library_dirs = [Path(path).resolve(strict=True) for path in args.library_dir]
     sdk = resolve_sdk(getattr(args, "sdk", None))
     min_os = getattr(args, "min_os", None) or MIN_OS
@@ -443,9 +459,12 @@ def package(args):
     app = output / "TeleRush.app"
     macos = app / "Contents/MacOS"
     frameworks = app / "Contents/Frameworks"
-    notices = app / "Contents/Resources/Licenses"
+    resources = app / "Contents/Resources"
+    notices = resources / "Licenses"
     for directory in (macos, frameworks, notices):
         directory.mkdir(parents=True)
+    copied_icon = resources / f"{ICON_NAME}.icns"
+    shutil.copyfile(icon, copied_icon)
     copied_binary = macos / EXECUTABLE
     shutil.copyfile(binary, copied_binary)
     copied_binary.chmod(0o755)
@@ -469,6 +488,8 @@ def package(args):
         artifacts.append({"path": dmg.name, "sha256": digest(dmg)})
     manifest = {"schema": 1, "bundle_id": BUNDLE_ID, "channel": "alpha",
                 "minimum_os": min_os, "sdk": Path(sdk).name, "qa": qa,
+                "icon": {"path": str(copied_icon.relative_to(app)),
+                         "sha256": digest(copied_icon)},
                 "artifacts": artifacts,
                 "native": native_manifest(app),
                 "licenses": [{"path": str(path.relative_to(notices)), "sha256": digest(path)}
@@ -493,6 +514,7 @@ def main():
     for name in ("binary", "tdlib", "licenses", "output"):
         package_parser.add_argument("--" + name, required=True)
     package_parser.add_argument("--library-dir", action="append", default=[])
+    package_parser.add_argument("--icon", default=str(DEFAULT_ICON))
     package_parser.add_argument("--sdk")
     package_parser.add_argument("--min-os")
     package_parser.add_argument("--tag")

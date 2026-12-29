@@ -1,4 +1,4 @@
-use rune::{Color, El, LineCap, Shape, canvas};
+use rune::{Color, El, LineCap, Shape, canvas, row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
@@ -31,6 +31,7 @@ pub enum IconKind {
     Activity,
     Chats,
     Unread,
+    Brand,
 }
 
 pub fn build_shape(kind: IconKind, size: f32, color: Color) -> Shape {
@@ -164,7 +165,36 @@ pub fn build_shape(kind: IconKind, size: f32, color: Color) -> Shape {
                 "M18 3.5C16.34 3.5 15 4.84 15 6.5C15 8.16 16.34 9.5 18 9.5C19.66 9.5 21 8.16 21 6.5C21 4.84 19.66 3.5 18 3.5Z",
             )
         }
+        IconKind::Brand => {
+            let blade = fill(base, "M3 11.2 L21 3.8 L19 7.4 L3 13.9 Z");
+            fill(
+                blade,
+                "M7.8 12.8 L17.6 8.8 L15.6 12.4 L11 14.2 L11 20.2 L7.8 21.5 Z",
+            )
+        }
     }
+}
+
+pub fn build_brand_mark_shape() -> Shape {
+    Shape::new()
+        .view_box(24.0, 24.0)
+        .fill_svg("M3 11.2 L21 3.8 L19 7.4 L3 13.9 Z", Color::srgb(0x71decb))
+        .fill_svg(
+            "M7.8 12.8 L17.6 8.8 L15.6 12.4 L11 14.2 L11 20.2 L7.8 21.5 Z",
+            Color::srgb(0xf1f5f4),
+        )
+}
+
+pub fn render_brand_mark(size: f32) -> El {
+    let inner = size * 0.68;
+    let radius = (size * 0.22).round();
+    row()
+        .size(size, size)
+        .center()
+        .radius(radius)
+        .fill(Color::srgb(0x151b1b))
+        .border(1.0, Color::srgb(0x71decb).alpha(0.24))
+        .child(canvas(build_brand_mark_shape()).size(inner, inner))
 }
 
 pub fn render(kind: IconKind, size: f32, color: Color) -> El {
@@ -207,10 +237,12 @@ mod tests {
             IconKind::Activity,
             IconKind::Chats,
             IconKind::Unread,
+            IconKind::Brand,
         ];
         for kind in all {
             let shape = build_shape(kind, 18.0, Color::WHITE);
             assert!(!shape.is_empty(), "{kind:?}");
         }
+        assert!(!build_brand_mark_shape().is_empty());
     }
 }

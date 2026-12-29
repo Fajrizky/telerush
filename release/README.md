@@ -42,8 +42,10 @@ also builds a compressed UDZO disk image (`TeleRush-<tag>-arm64.dmg`) with an
 `.dmg` in `SHA256SUMS` and `manifest.json`. Optional `--sdk auto` resolves the
 active Xcode SDK via `xcrun --show-sdk-path`, and `--min-os` sets
 `MACOSX_DEPLOYMENT_TARGET` and `LSMinimumSystemVersion` (omitting them keeps
-the local defaults defined in `package.py`). Verify a candidate bundle
-separately with:
+the local defaults defined in `package.py`). `package.py package` also bundles
+`docs/branding/AppIcon.icns` into `TeleRush.app/Contents/Resources/AppIcon.icns`
+(override with `--icon`, or regenerate offline via `python3 -B release/build_icon.py`).
+Verify a candidate bundle separately with:
 
 ```sh
 python3 -B release/package.py qa --app /path/to/new-package-output/TeleRush.app --min-os 14.0

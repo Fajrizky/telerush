@@ -1,8 +1,14 @@
 <div align="center">
 
-# TeleRush
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/branding/telerush-wordmark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/branding/telerush-wordmark-light.svg">
+  <img alt="TeleRush" src="docs/branding/telerush-wordmark-light.svg" width="320">
+</picture>
 
-**A lightweight native macOS client for Telegram, built to stay easy on RAM and easy on the eyes.**
+**Calm speed for Telegram on macOS.**
+
+An unofficial, lightweight native macOS client for Telegram, built to stay easy on RAM and easy on the eyes.
 
 We are testing four native Apple Silicon prototypes side by side. The leading build (Rust + Rune + TDLib) opens a 100,000-message chat demo in **58 MiB** of RAM.
 
@@ -191,6 +197,7 @@ telerush/
 ├── fixtures/        # Shared fake chat generator (see fixtures/README.md)
 ├── native/tdlib/    # Local TDLib 1.8.72 build & smoke test (see native/tdlib/README.md)
 ├── benchmarks/      # Launch sampler, runner, and RAM reports (see benchmarks/README.md)
+├── docs/branding/   # Brand assets (SVG wordmarks, app icon, social preview)
 └── release/         # Offline local packaging & license checks (see release/README.md)
 ```
 
@@ -226,6 +233,7 @@ Check [ROADMAP.md](ROADMAP.md) for the full plan, [CONTRIBUTING.md](CONTRIBUTING
 | --- | --- |
 | [ROADMAP.md](ROADMAP.md) | What is done, what is next, and live testing scope |
 | [DESIGN.md](DESIGN.md) | Colors, spacing, keyboard controls, and acceptance checks |
+| [BRANDING.md](BRANDING.md) | Official brand identity, color tokens, logo assets, and voice guidelines |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Offline build rules, prototype commands, and how to report changes |
 | [SECURITY.md](SECURITY.md) | Account safety, Keychain/API handling, local data, and private reporting |
 | [PRIVACY.md](PRIVACY.md) | Storage, diagnostics polling, logout cleanup, and current limits |

@@ -208,6 +208,7 @@ Load command 2
         self.assertEqual(package.BUILD_BINARY, "telerush-rune")
         self.assertEqual(package.EXECUTABLE, "TeleRush")
         self.assertEqual(metadata["CFBundleExecutable"], "TeleRush")
+        self.assertEqual(metadata["CFBundleIconFile"], "AppIcon")
         self.assertEqual(metadata["CFBundleIdentifier"], package.BUNDLE_ID)
         self.assertEqual(metadata["LSMinimumSystemVersion"], "27.2")
         self.assertEqual(metadata["TeleRushReleaseChannel"], "alpha")
@@ -217,6 +218,7 @@ Load command 2
         self.file("app/Contents/MacOS/" + package.EXECUTABLE)
         self.file("app/Contents/Frameworks/" + package.TDLIB)
         self.file("app/Contents/Resources/Licenses/NOTICE")
+        self.file("app/Contents/Resources/AppIcon.icns", b"icns\x00\x00\x00\x08")
         self.file("app/Contents/Info.plist", plistlib.dumps(package.info_plist()))
         calls = []
 
@@ -296,6 +298,26 @@ Load command 2
         self.assertEqual(observed["args"][observed["args"].index("-format") + 1], "UDZO")
         self.assertEqual(observed["args"][-1], str(dmg))
 
+    def test_missing_or_invalid_icon_fails_closed(self):
+        missing_args = argparse.Namespace(
+            binary=str(self.file("main")), tdlib=str(self.file(package.TDLIB)),
+            licenses=str(self.file("licenses/NOTICE").parent),
+            icon=str(self.root / "missing.icns"), library_dir=[],
+            output=str(self.root / "release-missing-icon"))
+        with self.assertRaises(ValueError):
+            package.package(missing_args)
+        self.assertFalse(Path(missing_args.output).exists())
+
+        bad_icon = self.file("bad.icns", b"not-an-icns")
+        bad_args = argparse.Namespace(
+            binary=str(self.file("main2")), tdlib=str(self.file("td2/" + package.TDLIB)),
+            licenses=str(self.root / "licenses"),
+            icon=str(bad_icon), library_dir=[],
+            output=str(self.root / "release-bad-icon"))
+        with self.assertRaises(ValueError):
+            package.package(bad_args)
+        self.assertFalse(Path(bad_args.output).exists())
+
     def test_package_with_dmg_records_both_artifacts_in_checksums_and_manifest(self):
         import json
         binary = self.file("in/telerush-rune", b"bin")
@@ -314,6 +336,7 @@ Load command 2
         args = argparse.Namespace(
             binary=str(binary), tdlib=str(tdlib),
             licenses=str(self.root / "licenses"), library_dir=[],
+            icon=str(self.file("in/AppIcon.icns", b"icns\x00\x00\x00\x08")),
             output=str(out_dir), sdk="/Library/SDKs/MacOSX15.sdk",
             min_os="14.0", tag="v0.1.0-alpha", dmg=True)
         with patch.object(package, "copy_native_closure", return_value=[]), \
@@ -332,6 +355,9 @@ Load command 2
         manifest = json.loads((out_dir / "manifest.json").read_text())
         self.assertEqual(manifest["minimum_os"], "14.0")
         self.assertEqual(manifest["sdk"], "MacOSX15.sdk")
+        self.assertTrue((out_dir / "TeleRush.app/Contents/Resources/AppIcon.icns").is_file())
+        self.assertEqual(manifest["icon"]["path"], "Contents/Resources/AppIcon.icns")
+        self.assertEqual(len(manifest["icon"]["sha256"]), 64)
         self.assertEqual([item["path"] for item in manifest["artifacts"]], [zip_name, dmg_name])
 
 

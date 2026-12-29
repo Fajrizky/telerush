@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="telerush-og-title">
+  <title id="telerush-og-title">TeleRush GitHub Social Preview (1280x640)</title>
+  <defs>
+    <!-- App Icon background -->
+    <linearGradient id="icon-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151B1B" />
+      <stop offset="100%" stop-color="#183D38" />
+    </linearGradient>
+
+    <!-- Sparkline area gradient -->
+    <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#71DECB" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#71DECB" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas Base -->
+  <rect width="1280" height="640" fill="#151B1B" />
+
+  <!-- Subtle outer frame line -->
+  <rect x="0.5" y="0.5" width="1279" height="639" fill="none" stroke="#71DECB" stroke-opacity="0.12" />
+
+  <!-- LEFT COLUMN: Brand Mark, Wordmark, Subtitle, Pills -->
+  <g transform="translate(76, 178)">
+    <!-- Squircle Icon (The Swift Transcript) -->
+    <g transform="translate(0, 0)">
+      <rect x="0" y="0" width="96" height="96" rx="22" ry="22" fill="url(#icon-bg)" />
+      <rect x="1.5" y="1.5" width="93" height="93" rx="20.5" ry="20.5" fill="none" stroke="#71DECB" stroke-opacity="0.24" stroke-width="1.5" />
+      <g transform="scale(0.09375)">
+        <polygon points="180,450 850,185 786,296 180,536" fill="#71DECB" />
+        <path d="M356,508 L720,364 L656,478 L464,554 L464,794 L356,836 Z" fill="#F1F5F4" />
+      </g>
+    </g>
+
+    <!-- Dual-Tone Wordmark -->
+    <text x="122" y="68" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="68" font-weight="600" letter-spacing="-0.025em">
+      <tspan fill="#F1F5F4">Tele</tspan><tspan fill="#71DECB">Rush</tspan>
+    </text>
+
+    <!-- Subtitle -->
+    <text x="2" y="146" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif" font-size="24" font-weight="400" fill="#B1BFBD">
+      Native macOS Telegram client prototypes
+    </text>
+
+    <!-- Tagline -->
+    <text x="2" y="182" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif" font-size="16" font-weight="400" fill="#71DECB" fill-opacity="0.85">
+      Calm speed for Telegram on macOS.
+    </text>
+
+    <!-- 3 Monospace Pills -->
+    <g transform="translate(0, 224)">
+      <!-- Pill 1: 58 MiB -->
+      <rect x="0" y="0" width="112" height="38" rx="19" fill="#183D38" fill-opacity="0.7" stroke="#71DECB" stroke-opacity="0.45" stroke-width="1.2" />
+      <text x="56" y="24" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="15" font-weight="500" fill="#71DECB">58 MiB</text>
+
+      <!-- Pill 2: Apple Silicon -->
+      <rect x="126" y="0" width="166" height="38" rx="19" fill="#202827" stroke="#B1BFBD" stroke-opacity="0.28" stroke-width="1.2" />
+      <text x="209" y="24" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="15" font-weight="500" fill="#F1F5F4">Apple Silicon</text>
+
+      <!-- Pill 3: Apache-2.0 -->
+      <rect x="306" y="0" width="142" height="38" rx="19" fill="#202827" stroke="#B1BFBD" stroke-opacity="0.28" stroke-width="1.2" />
+      <text x="377" y="24" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="15" font-weight="500" fill="#F1F5F4">Apache-2.0</text>
+    </g>
+  </g>
+
+  <!-- RIGHT COLUMN: Minimalist Dark Mode App Window & Diagnostics Panel -->
+  <g transform="translate(684, 118)">
+    <!-- Window Frame -->
+    <rect x="0" y="0" width="528" height="404" rx="14" fill="#192020" stroke="#71DECB" stroke-opacity="0.18" stroke-width="1.2" />
+
+    <!-- Sidebar -->
+    <rect x="0" y="0" width="166" height="404" rx="14" fill="#202827" />
+    <rect x="152" y="0" width="14" height="404" fill="#202827" />
+    <line x1="166" y1="0" x2="166" y2="404" stroke="#F1F5F4" stroke-opacity="0.08" />
+
+    <!-- macOS Traffic Lights -->
+    <circle cx="22" cy="22" r="5" fill="#505D5C" />
+    <circle cx="38" cy="22" r="5" fill="#505D5C" />
+    <circle cx="54" cy="22" r="5" fill="#505D5C" />
+
+    <!-- Sidebar Chat List Items -->
+    <rect x="14" y="52" width="138" height="42" rx="8" fill="#183D38" />
+    <rect x="26" y="64" width="72" height="6" rx="3" fill="#F1F5F4" />
+    <rect x="26" y="77" width="96" height="5" rx="2.5" fill="#71DECB" fill-opacity="0.65" />
+
+    <rect x="26" y="114" width="64" height="6" rx="3" fill="#B1BFBD" fill-opacity="0.7" />
+    <rect x="26" y="127" width="104" height="5" rx="2.5" fill="#505D5C" />
+
+    <rect x="26" y="158" width="84" height="6" rx="3" fill="#B1BFBD" fill-opacity="0.7" />
+    <rect x="26" y="171" width="90" height="5" rx="2.5" fill="#505D5C" />
+
+    <rect x="26" y="202" width="58" height="6" rx="3" fill="#B1BFBD" fill-opacity="0.55" />
+    <rect x="26" y="215" width="98" height="5" rx="2.5" fill="#505D5C" fill-opacity="0.8" />
+
+    <!-- Transcript Area -->
+    <text x="190" y="34" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600" fill="#F1F5F4">Engineering Notes</text>
+    <line x1="166" y1="50" x2="528" y2="50" stroke="#F1F5F4" stroke-opacity="0.08" />
+
+    <!-- Abstract Transcript Lines -->
+    <rect x="190" y="72" width="120" height="6" rx="3" fill="#B1BFBD" fill-opacity="0.75" />
+    <rect x="190" y="88" width="236" height="6" rx="3" fill="#F1F5F4" fill-opacity="0.45" />
+    <rect x="190" y="102" width="184" height="6" rx="3" fill="#F1F5F4" fill-opacity="0.35" />
+
+    <rect x="190" y="132" width="96" height="6" rx="3" fill="#71DECB" fill-opacity="0.75" />
+    <rect x="190" y="148" width="262" height="6" rx="3" fill="#F1F5F4" fill-opacity="0.45" />
+
+    <!-- Floating Resources & Diagnostics Panel (Cmd+Shift+D) -->
+    <g transform="translate(190, 186)">
+      <rect x="0" y="0" width="314" height="190" rx="10" fill="#151B1B" stroke="#71DECB" stroke-opacity="0.32" stroke-width="1.2" />
+      <text x="18" y="28" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="12" font-weight="600" fill="#F1F5F4">Resources &amp; Diagnostics</text>
+      <text x="296" y="28" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#B1BFBD">Cmd+Shift+D</text>
+      <line x1="18" y1="42" x2="296" y2="42" stroke="#F1F5F4" stroke-opacity="0.08" />
+
+      <text x="18" y="68" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="11" fill="#B1BFBD">Physical footprint (median)</text>
+      <text x="18" y="96" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="28" font-weight="600" fill="#71DECB">58.0 MiB</text>
+
+      <!-- Sparkline Chart -->
+      <path d="M18,156 L50,152 L84,148 L118,150 L152,146 L186,144 L220,145 L254,141 L296,142 L296,170 L18,170 Z" fill="url(#spark-fill)" />
+      <polyline points="18,156 50,152 84,148 118,150 152,146 186,144 220,145 254,141 296,142" fill="none" stroke="#71DECB" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    </g>
+  </g>
+</svg>

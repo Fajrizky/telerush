@@ -135,7 +135,7 @@ jobs:
           cat <<EOF > "$notes"
           ## TeleRush ${TAG} (macOS Apple Silicon Alpha)
 
-          Experimental, lightweight unofficial desktop client for Telegram.
+          Calm speed for Telegram on macOS. Experimental, unofficial native desktop client for Apple Silicon.
 
           ### Assets
           - \`TeleRush-${TAG}-arm64.dmg\`: drag-and-drop macOS installer (Apple Silicon, macOS ${MIN_OS}+)
