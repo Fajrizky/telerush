@@ -99,10 +99,16 @@ impl Conversation {
     }
 
     fn positions(&mut self, v: &Value) {
-        self.order = list(&v["positions"])
+        if let Some(pos) = list(&v["positions"])
             .iter()
             .find(|p| kind(&p["list"]) == "chatListMain")
-            .map_or(0, |p| number(&p["order"]));
+        {
+            self.order = number(&pos["order"]);
+            self.row.pinned = pos["is_pinned"] == true;
+        } else {
+            self.order = 0;
+            self.row.pinned = false;
+        }
     }
 
     fn last(&mut self, message: &Value) {
@@ -402,6 +408,69 @@ impl Engine {
             {
                 self.load_topics(chat, true);
             }
+            Request::SetPinned { chat, pinned } => {
+                if let Some(c) = self.chats.get_mut(&chat)
+                    && c.order > 0
+                {
+                    c.row.pinned = pinned;
+                    self.dirty = true;
+                    self.queue(
+                        "pin",
+                        json!({
+                            "@type":"toggleChatIsPinned",
+                            "chat_list":{"@type":"chatListMain"},
+                            "chat_id":chat,
+                            "is_pinned":pinned
+                        }),
+                    );
+                }
+            }
+            Request::SetMuted { chat, muted } => {
+                if let Some(c) = self.chats.get_mut(&chat)
+                    && c.order > 0
+                {
+                    c.muted = Some(muted);
+                    self.dirty = true;
+                    self.queue(
+                        "mute",
+                        json!({
+                            "@type":"setChatNotificationSettings",
+                            "chat_id":chat,
+                            "notification_settings":{
+                                "@type":"chatNotificationSettings",
+                                "use_default_mute_for":false,
+                                "mute_for":if muted { i32::MAX } else { 0 },
+                                "use_default_sound":true,
+                                "use_default_show_preview":true,
+                                "use_default_mute_stories":true,
+                                "use_default_story_sound":true,
+                                "use_default_show_story_poster":true,
+                                "use_default_disable_pinned_message_notifications":true,
+                                "use_default_disable_mention_notifications":true
+                            }
+                        }),
+                    );
+                }
+            }
+            Request::SetUnread { chat, unread } => {
+                if let Some(c) = self.chats.get_mut(&chat)
+                    && c.order > 0
+                {
+                    c.row.marked_unread = unread;
+                    if !unread {
+                        c.row.unread = 0;
+                    }
+                    self.dirty = true;
+                    self.queue(
+                        "unread",
+                        json!({
+                            "@type":"toggleChatIsMarkedAsUnread",
+                            "chat_id":chat,
+                            "is_marked_as_unread":unread
+                        }),
+                    );
+                }
+            }
             Request::Close => self.close(),
             Request::Older(chat)
                 if self.active == Some(chat) && self.older && self.history.is_none() =>
@@ -612,6 +681,7 @@ impl Engine {
                 member_count,
                 is_forum,
                 unread: number(&v["unread_count"]).max(0) as u32,
+                marked_unread: v["is_marked_as_unread"] == true,
                 ..Default::default()
             },
             last_read_outbox_id: number(&v["last_read_outbox_message_id"]),
@@ -652,6 +722,9 @@ impl Engine {
             "updateChatHasProtectedContent" => c.protected = v["has_protected_content"] == true,
             "updateChatNotificationSettings" => c.settings(&v["notification_settings"]),
             "updateChatReadInbox" => c.row.unread = number(&v["unread_count"]).max(0) as u32,
+            "updateChatIsMarkedAsUnread" => {
+                c.row.marked_unread = v["is_marked_as_unread"] == true;
+            }
             "updateChatReadOutbox" => {
                 c.last_read_outbox_id = c
                     .last_read_outbox_id
@@ -661,6 +734,7 @@ impl Engine {
             }
             "updateChatPosition" if kind(&v["position"]["list"]) == "chatListMain" => {
                 c.order = number(&v["position"]["order"]);
+                c.row.pinned = v["position"]["is_pinned"] == true;
             }
             "updateChatRemovedFromList" if kind(&v["chat_list"]) == "chatListMain" => c.order = 0,
             "updateChatLastMessage" => {

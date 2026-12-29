@@ -17,6 +17,18 @@ pub enum Request {
     CloseTopic(i64),
     OpenAllMessages(i64),
     MoreTopics(i64),
+    SetPinned {
+        chat: i64,
+        pinned: bool,
+    },
+    SetMuted {
+        chat: i64,
+        muted: bool,
+    },
+    SetUnread {
+        chat: i64,
+        unread: bool,
+    },
     Close,
     Older(i64),
     Latest(i64),
@@ -110,6 +122,8 @@ pub struct Chat {
     pub member_count: u32,
     pub is_forum: bool,
     pub unread: u32,
+    pub marked_unread: bool,
+    pub pinned: bool,
     pub last_date: i64,
     pub muted: bool,
     pub last_outgoing: bool,

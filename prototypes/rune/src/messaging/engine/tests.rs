@@ -490,3 +490,43 @@ fn forum_topics_load_filter_messages_and_send_with_thread_id() {
     assert_eq!(s3.active_topic, None);
     assert!(s3.messages.is_empty());
 }
+
+#[test]
+fn pin_mute_and_unread_requests_sync_to_tdlib() {
+    let mut e = Engine::default();
+    e.update(&chat(1, 100));
+    e.request(Request::SetPinned {
+        chat: 1,
+        pinned: true,
+    });
+    let pin_req = take(&mut e, "toggleChatIsPinned");
+    assert_eq!(pin_req["chat_id"], 1);
+    assert_eq!(pin_req["is_pinned"], true);
+
+    e.request(Request::SetMuted {
+        chat: 1,
+        muted: true,
+    });
+    let mute_req = take(&mut e, "setChatNotificationSettings");
+    assert_eq!(mute_req["chat_id"], 1);
+    assert_eq!(mute_req["notification_settings"]["mute_for"], i32::MAX);
+
+    e.request(Request::SetUnread {
+        chat: 1,
+        unread: true,
+    });
+    let unread_req = take(&mut e, "toggleChatIsMarkedAsUnread");
+    assert_eq!(unread_req["chat_id"], 1);
+    assert_eq!(unread_req["is_marked_as_unread"], true);
+
+    let s = e.snapshot().unwrap();
+    assert!(s.chats[0].pinned);
+    assert!(s.chats[0].muted);
+    assert!(s.chats[0].marked_unread);
+
+    e.update(
+        &json!({"@type":"updateChatIsMarkedAsUnread","chat_id":1,"is_marked_as_unread":false}),
+    );
+    e.published = None;
+    assert!(!e.snapshot().unwrap().chats[0].marked_unread);
+}

@@ -552,6 +552,8 @@ fn chats_version(inbox: &Inbox, row_indices: &[usize]) -> u64 {
             c.is_forum.hash(&mut h);
             c.member_count.hash(&mut h);
             c.unread.hash(&mut h);
+            c.marked_unread.hash(&mut h);
+            c.pinned.hash(&mut h);
             c.typing.hash(&mut h);
             c.muted.hash(&mut h);
             c.last_date.hash(&mut h);
@@ -710,7 +712,9 @@ impl Login {
             return;
         };
         let is_forum = c.is_forum;
-        let is_pinned = i.pinned.contains(&id);
+        let is_pinned = i.is_pinned(c);
+        let is_muted = c.muted;
+        let is_unread = c.unread > 0 || c.marked_unread;
         let has_draft = i.has_draft(id);
         let title = plain_name(&c.title);
         let mut menu = PopupMenu::new()
@@ -726,6 +730,18 @@ impl Login {
                 "pin",
                 if is_pinned { "Unpin" } else { "Pin" },
             ))
+            .item(PopupItem::new(
+                "mute",
+                if is_muted { "Unmute" } else { "Mute" },
+            ))
+            .item(PopupItem::new(
+                "unread",
+                if is_unread {
+                    "Mark as read"
+                } else {
+                    "Mark as unread"
+                },
+            ))
             .item(PopupItem::new("info", "Chat info"))
             .separator();
         if has_draft {
@@ -739,11 +755,63 @@ impl Login {
             match action {
                 "open" => s.select(Some(id), tx),
                 "pin" => {
-                    if let Step::Ready(i) = &mut s.step
-                        && !i.pinned.remove(&id)
-                    {
-                        i.pinned.insert(id);
-                        tx.scroll_into_view(chat_key(id));
+                    let next = if let Step::Ready(i) = &mut s.step {
+                        let currently = i
+                            .snapshot
+                            .chats
+                            .iter()
+                            .find(|c| c.id == id)
+                            .is_some_and(|c| i.is_pinned(c));
+                        let next = !currently;
+                        if next {
+                            i.pinned.insert(id);
+                            tx.scroll_into_view(chat_key(id));
+                        } else {
+                            i.pinned.remove(&id);
+                        }
+                        if let Some(c) = i.snapshot.chats.iter_mut().find(|c| c.id == id) {
+                            c.pinned = next;
+                        }
+                        Some(next)
+                    } else {
+                        None
+                    };
+                    if let Some(pinned) = next {
+                        s.request(Request::SetPinned { chat: id, pinned });
+                    }
+                }
+                "mute" => {
+                    let next = if let Step::Ready(i) = &mut s.step {
+                        if let Some(c) = i.snapshot.chats.iter_mut().find(|c| c.id == id) {
+                            c.muted = !c.muted;
+                            Some(c.muted)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(muted) = next {
+                        s.request(Request::SetMuted { chat: id, muted });
+                    }
+                }
+                "unread" => {
+                    let next = if let Step::Ready(i) = &mut s.step {
+                        if let Some(c) = i.snapshot.chats.iter_mut().find(|c| c.id == id) {
+                            let mark_unread = !(c.unread > 0 || c.marked_unread);
+                            c.marked_unread = mark_unread;
+                            if !mark_unread {
+                                c.unread = 0;
+                            }
+                            Some(mark_unread)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(unread) = next {
+                        s.request(Request::SetUnread { chat: id, unread });
                     }
                 }
                 "info" => {
@@ -3186,7 +3254,7 @@ mod tests {
 
     #[test]
     fn sidebar_chat_right_click_context_menu() {
-        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
         let (x, y) = rt.find("chat-1").expect("missing chat-1");
         rt.secondary_down(x, y);
         rt.secondary_up(x, y);
@@ -3195,6 +3263,56 @@ mod tests {
         rt.resolve_popup(Some("pin")).unwrap();
         frame(&mut rt);
         assert!(rt.state.inbox().unwrap().pinned.contains(&1));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::SetPinned {
+                chat: 1,
+                pinned: true
+            }))
+        ));
+
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("mute")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.inbox().unwrap().snapshot.chats[0].muted);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::SetMuted {
+                chat: 1,
+                muted: true
+            }))
+        ));
+
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("unread")).unwrap();
+        frame(&mut rt);
+        assert_eq!(rt.state.inbox().unwrap().snapshot.chats[0].unread, 0);
+        assert!(!rt.state.inbox().unwrap().snapshot.chats[0].marked_unread);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::SetUnread {
+                chat: 1,
+                unread: false
+            }))
+        ));
+
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("unread")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.inbox().unwrap().snapshot.chats[0].marked_unread);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::SetUnread {
+                chat: 1,
+                unread: true
+            }))
+        ));
 
         rt.update(|s, _| {
             if let Step::Ready(i) = &mut s.step {
@@ -3252,6 +3370,10 @@ impl Inbox {
         self.draft_text(id).is_some()
     }
 
+    fn is_pinned(&self, c: &Chat) -> bool {
+        c.pinned || self.pinned.contains(&c.id)
+    }
+
     fn filtered_chat_indices(&self) -> Vec<usize> {
         let query = self.search.text.trim().to_lowercase();
         let mut indices: Vec<usize> = self
@@ -3262,8 +3384,8 @@ impl Inbox {
             .filter(|(_, c)| {
                 let folder_ok = match self.folder {
                     Folder::All => true,
-                    Folder::Unread => c.unread > 0,
-                    Folder::Pinned => self.pinned.contains(&c.id),
+                    Folder::Unread => c.unread > 0 || c.marked_unread,
+                    Folder::Pinned => self.is_pinned(c),
                     Folder::Drafts => self.has_draft(c.id),
                     Folder::Muted => c.muted,
                 };
@@ -3277,8 +3399,8 @@ impl Inbox {
         indices.sort_by(|&a, &b| {
             let ca = &self.snapshot.chats[a];
             let cb = &self.snapshot.chats[b];
-            let pa = !self.pinned.contains(&ca.id);
-            let pb = !self.pinned.contains(&cb.id);
+            let pa = !self.is_pinned(ca);
+            let pb = !self.is_pinned(cb);
             pa.cmp(&pb).then_with(|| match self.sort {
                 SortOrder::Recent => a.cmp(&b),
                 SortOrder::UnreadFirst => cb.unread.cmp(&ca.unread).then_with(|| a.cmp(&b)),
@@ -3294,10 +3416,10 @@ impl Inbox {
     fn folder_counts(&self) -> (usize, usize, usize, usize) {
         let (mut unread, mut pinned, mut drafts, mut muted) = (0, 0, 0, 0);
         for c in &self.snapshot.chats {
-            if c.unread > 0 {
+            if c.unread > 0 || c.marked_unread {
                 unread += 1;
             }
-            if self.pinned.contains(&c.id) {
+            if self.is_pinned(c) {
                 pinned += 1;
             }
             if self.has_draft(c.id) {
