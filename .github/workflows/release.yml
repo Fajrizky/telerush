@@ -17,7 +17,7 @@ jobs:
     env:
       TDLIB_VERSION: "1.8.72"
       TDLIB_SHA256: "a985e5dff9303878abcac9262beedcdc3061e5c03bcdcc452f5545b97ab29eab"
-      MIN_OS: "14.0"
+      MIN_OS: "15.0"
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -69,7 +69,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="$flags" \
             -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 \
             -DGPERF_EXECUTABLE="$(command -v gperf)"
-          /opt/homebrew/opt/cmake/bin/cmake --build "$build" --target tdjson -j2
+          /opt/homebrew/opt/cmake/bin/cmake --build "$build" --target tdjson -j"$(sysctl -n hw.ncpu)"
           test -f "$build/libtdjson.dylib"
 
       - name: Collect license evidence

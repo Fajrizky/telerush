@@ -60,7 +60,7 @@ git tag v0.1.0-alpha && git push origin v0.1.0-alpha
 
 The workflow installs Homebrew `cmake`, `gperf`, and `openssl@3`, builds the
 pinned TDLib `v1.8.72` source with path-prefix remapping, builds and packages
-`TeleRush.app` with `--sdk auto --min-os 14.0 --dmg`, runs `package.py qa`,
+`TeleRush.app` with `--sdk auto --min-os 15.0 --dmg`, runs `package.py qa`,
 and publishes `TeleRush-<tag>-arm64.dmg`, `TeleRush-<tag>-arm64.zip`,
 `SHA256SUMS`, and `manifest.json` as a GitHub pre-release. It never runs
 `--login`.
