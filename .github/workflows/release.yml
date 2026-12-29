@@ -23,7 +23,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Determine release tag
         id: meta
@@ -128,7 +128,7 @@ jobs:
             --min-os "${MACOS_MIN_OS}"
 
       - name: Upload macOS release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-macos
           path: |
@@ -140,7 +140,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Determine release tag
         id: meta
@@ -192,7 +192,7 @@ jobs:
       - name: Collect license evidence
         run: |
           mkdir -p dist
-          python3 -B release/licenses.py --output dist/licenses
+          python3 -B release/licenses.py --output dist/licenses --target x86_64-unknown-linux-gnu --platform linux
 
       - name: Build TeleRush Rune binary (Linux)
         env:
@@ -216,7 +216,7 @@ jobs:
           tar -C dist -czf "dist/TeleRush-${TAG}-linux-x86_64.tar.gz" "TeleRush-${TAG}-linux-x86_64"
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-linux
           path: dist/TeleRush-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
@@ -225,7 +225,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Determine release tag
         id: meta
@@ -274,9 +274,11 @@ jobs:
           if (-not (Test-Path "$build\Release\tdjson.dll")) { throw "Missing tdjson.dll" }
 
       - name: Collect license evidence
+        shell: pwsh
         run: |
-          mkdir -p dist
-          python -B release/licenses.py --output dist/licenses
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          python -B release/licenses.py --output dist/licenses --target x86_64-pc-windows-msvc --platform windows --vcpkg-root "$env:VCPKG_INSTALLATION_ROOT"
 
       - name: Build TeleRush Rune binary (Windows)
         env:
@@ -301,7 +303,7 @@ jobs:
           Compress-Archive -Path "$pkg" -DestinationPath "dist\TeleRush-${env:TAG}-windows-x86_64.zip" -Force
 
       - name: Upload Windows release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-windows
           path: dist/TeleRush-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
@@ -312,7 +314,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v6
         with:
           path: artifacts
           merge-multiple: true

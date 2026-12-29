@@ -160,6 +160,90 @@ class LicenseTests(unittest.TestCase):
             self.assertIn("--offline", args)
             self.assertIn("--locked", args)
 
+    def test_linux_native_evidence_uses_only_synthetic_inputs(self):
+        td = self.root / "native/tdlib/.cache/td-1.8.72"
+        td.mkdir(parents=True)
+        (td / "LICENSE_1_0.txt").write_text("synthetic TDLib license\n")
+        copyright_file = self.root / "debian/copyright"
+        copyright_file.parent.mkdir()
+        copyright_file.write_text("synthetic OpenSSL copyright\n")
+        evidence = licenses.native_evidence(
+            self.root, "linux", debian_copyright=copyright_file,
+            package_query="3.0.13-1")
+        self.assertEqual(evidence[0][1][0][1], b"synthetic TDLib license\n")
+        self.assertEqual(evidence[1][0]["source_id"], "debian:libssl-dev/3.0.13-1")
+        self.assertEqual(evidence[1][1][0][1], b"synthetic OpenSSL copyright\n")
+
+    def test_linux_generate_passes_target_to_cargo_and_manifest(self):
+        (self.root / "LICENSE").write_text("project license\n")
+        (self.root / "prototypes/rune").mkdir(parents=True)
+        package = dict(self.package, name="telerush-rune", version="0.1.0",
+                       source=None, license="Apache-2.0",
+                       manifest_path=str(self.root.resolve() / "prototypes/rune/Cargo.toml"))
+        td = self.root / "native/tdlib/.cache/td-1.8.72"
+        td.mkdir(parents=True)
+        (td / "LICENSE_1_0.txt").write_text("synthetic TDLib license\n")
+        copyright_file = self.root / "debian/copyright"
+        copyright_file.parent.mkdir()
+        copyright_file.write_text("synthetic OpenSSL copyright\n")
+        calls = []
+        def fake_cargo(root, command, extra, target=licenses.TARGET):
+            calls.append((command, list(extra)))
+            return json.dumps({"packages": [package]}) if command == "metadata" else "telerush-rune v0.1.0"
+        output = self.root / "licenses"
+        with patch.object(licenses, "cargo", side_effect=fake_cargo):
+            manifest = licenses.generate(
+                output, root=self.root, target="x86_64-unknown-linux-gnu",
+                platform="linux", debian_copyright=copyright_file,
+                package_query="3.0.13-1")
+        self.assertEqual(manifest["target"], "x86_64-unknown-linux-gnu")
+        self.assertIn("--filter-platform", calls[0][1])
+        self.assertIn("x86_64-unknown-linux-gnu", calls[0][1])
+        self.assertIn("x86_64-unknown-linux-gnu", calls[1][1])
+
+    def test_windows_native_evidence_uses_synthetic_vcpkg_inputs(self):
+        td = self.root / "native/tdlib/.cache/td-1.8.72"
+        td.mkdir(parents=True)
+        (td / "LICENSE_1_0.txt").write_text("synthetic TDLib license\n")
+        vcpkg = self.root / "vcpkg"
+        copyright_file = vcpkg / "installed/x64-windows/share/openssl/copyright"
+        copyright_file.parent.mkdir(parents=True)
+        copyright_file.write_text("synthetic OpenSSL copyright\n")
+        with patch.object(licenses.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "openssl:x64-windows 3.5.2#1\nzlib:x64-windows 1.3\n"
+            evidence = licenses.native_evidence(self.root, "windows",
+                                                vcpkg_root=vcpkg)
+        self.assertEqual(evidence[1][0]["version"], "3.5.2#1")
+        self.assertEqual(evidence[1][0]["source_id"],
+                         "vcpkg:openssl:x64-windows/3.5.2#1")
+        self.assertEqual(evidence[1][1][0][1], b"synthetic OpenSSL copyright\n")
+
+    def test_windows_native_evidence_fails_closed_without_exact_package(self):
+        with patch.object(licenses.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "openssl:x64-windows\n"
+            with self.assertRaises(licenses.LicenseError):
+                licenses.native_evidence(self.root, "windows",
+                                         vcpkg_root=self.root / "vcpkg")
+
+    def test_windows_native_evidence_rejects_intermediate_symlink(self):
+        td = self.root / "native/tdlib/.cache/td-1.8.72"
+        td.mkdir(parents=True)
+        (td / "LICENSE_1_0.txt").write_text("synthetic TDLib license\n")
+        vcpkg = self.root / "vcpkg"
+        share_parent = vcpkg / "installed/x64-windows"
+        share_parent.mkdir(parents=True)
+        outside = self.root / "outside-share/openssl"
+        outside.mkdir(parents=True)
+        (outside / "copyright").write_text("synthetic OpenSSL copyright\n")
+        (share_parent / "share").symlink_to(outside.parent, target_is_directory=True)
+        with patch.object(licenses.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "openssl:x64-windows 3.5.2#1\n"
+            with self.assertRaisesRegex(licenses.LicenseError, "symlink"):
+                licenses.native_evidence(self.root, "windows", vcpkg_root=vcpkg)
+
     def test_private_manifest_rejected_before_output(self):
         output = self.root / "new"
         evidence = [({"name": "dummy", "source_id": "/Users/private/cache"},

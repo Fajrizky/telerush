@@ -101,7 +101,9 @@ def scan(root):
     return licenses, fonts
 
 
-def cargo(root, command, extra):
+def cargo(root, command, extra, target=TARGET):
+    if command in {"metadata", "tree"}:
+        extra = [target if value == TARGET else value for value in extra]
     args = ["cargo", command, "--locked", "--offline", "--manifest-path",
             str(root / "prototypes/rune/Cargo.toml"), *extra]
     try:
@@ -206,8 +208,76 @@ def package_evidence(package, root, cargo_home):
     }, [(safe_relative(p, boundary), text_bytes(p, boundary)) for p in files]
 
 
-def native_evidence(root, openssl=Path("/opt/homebrew/opt/openssl@3")):
+def native_evidence(root, platform="macos", openssl=Path("/opt/homebrew/opt/openssl@3"),
+                    debian_copyright=Path("/usr/share/doc/libssl-dev/copyright"),
+                    package_query=None, vcpkg_root=None):
     td = root / "native/tdlib/.cache/td-1.8.72"
+    if platform == "windows":
+        if vcpkg_root is None:
+            raise LicenseError("vcpkg installation root is required")
+        vcpkg_root = Path(vcpkg_root)
+        if vcpkg_root.is_symlink():
+            raise LicenseError("vcpkg installation root is a symlink")
+        if package_query is None:
+            try:
+                result = subprocess.run(
+                    ["vcpkg", "list"], cwd=vcpkg_root, capture_output=True,
+                    text=True, check=False, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                raise LicenseError("cannot inspect installed vcpkg packages") from None
+            if result.returncode:
+                raise LicenseError("cannot inspect installed vcpkg packages")
+            matches = re.findall(
+                r"(?m)^openssl:x64-windows ([0-9][0-9A-Za-z.+_~-]*(?:#[0-9]+)?)(?:\s|$)",
+                result.stdout)
+            if len(matches) != 1:
+                raise LicenseError("cannot determine installed OpenSSL version")
+            version = matches[0]
+        else:
+            version = package_query
+        if not re.fullmatch(r"[0-9][0-9A-Za-z.+_~-]*(?:#[0-9]+)?", version):
+            raise LicenseError("unexpected installed OpenSSL version")
+        openssl_copyright = (vcpkg_root / "installed/x64-windows/share/openssl"
+                             / "copyright")
+        safe_relative(openssl_copyright, vcpkg_root)
+        return [
+            ({"name": "TDLib", "version": "1.8.72", "spdx": "BSL-1.0",
+              "source_id": "project:native/tdlib/.cache/td-1.8.72"},
+             [("LICENSE_1_0.txt", text_bytes(td / "LICENSE_1_0.txt", td))]),
+            ({"name": "OpenSSL", "version": version, "spdx": "Apache-2.0",
+              "source_id": "vcpkg:openssl:x64-windows/" + version},
+             [("copyright", text_bytes(openssl_copyright,
+                                       openssl_copyright.parent))]),
+        ]
+    if platform == "linux":
+        if package_query is None:
+            try:
+                result = subprocess.run(
+                    ["dpkg-query", "-W", "-f=${Version}", "libssl-dev"],
+                    capture_output=True, text=True, check=False, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                raise LicenseError("cannot inspect installed libssl-dev package") from None
+            if result.returncode:
+                raise LicenseError("cannot inspect installed libssl-dev package")
+            version = result.stdout.strip()
+        else:
+            version = package_query
+        if not re.fullmatch(r"[0-9][0-9A-Za-z.+:~-]*", version):
+            raise LicenseError("unexpected installed libssl-dev version")
+        debian_copyright = Path(debian_copyright)
+        if debian_copyright.is_symlink():
+            raise LicenseError("OpenSSL copyright file is a symlink")
+        return [
+            ({"name": "TDLib", "version": "1.8.72", "spdx": "BSL-1.0",
+              "source_id": "project:native/tdlib/.cache/td-1.8.72"},
+             [("LICENSE_1_0.txt", text_bytes(td / "LICENSE_1_0.txt", td))]),
+            ({"name": "OpenSSL", "version": version, "spdx": "Apache-2.0",
+              "source_id": "debian:libssl-dev/" + version},
+             [("copyright", text_bytes(debian_copyright,
+                                       debian_copyright.parent))]),
+        ]
+    if platform != "macos":
+        raise LicenseError("unsupported native evidence platform")
     # This one explicit Homebrew opt link is allowed. Its target must be the
     # fixed local formula's Cellar; no dependency walk follows arbitrary links.
     resolved = openssl.resolve(strict=True)
@@ -228,12 +298,12 @@ def native_evidence(root, openssl=Path("/opt/homebrew/opt/openssl@3")):
     ]
 
 
-def write_bundle(output, evidence):
+def write_bundle(output, evidence, target=TARGET):
     """Validate all evidence in memory, then exclusively create a new directory."""
     output = Path(output)
     if os.path.lexists(output):
         raise LicenseError("output already exists; choose a new directory")
-    manifest = {"schema_version": 1, "target": TARGET,
+    manifest = {"schema_version": 1, "target": target,
                 "dependency_edges": ["normal", "build"],
                 "coverage": "license-text evidence; not legal clearance",
                 "packages": []}
@@ -267,13 +337,16 @@ def write_bundle(output, evidence):
     return manifest
 
 
-def generate(output, root=ROOT):
+def generate(output, root=ROOT, target=TARGET, platform="macos",
+             openssl=Path("/opt/homebrew/opt/openssl@3"),
+             debian_copyright=Path("/usr/share/doc/libssl-dev/copyright"),
+             package_query=None, vcpkg_root=None):
     root = Path(root).resolve()
     if os.path.lexists(output):
         raise LicenseError("output already exists; choose a new directory")
     metadata = json.loads(cargo(root, "metadata",
-                               ["--format-version", "1", "--filter-platform", TARGET]))
-    tree = cargo(root, "tree", ["--target", TARGET, "--edges", "normal,build",
+                               ["--format-version", "1", "--filter-platform", target]))
+    tree = cargo(root, "tree", ["--target", target, "--edges", "normal,build",
                                "--prefix", "none", "--format", "{p}"])
     packages = selected_packages(metadata, tree)
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
@@ -291,17 +364,25 @@ def generate(output, root=ROOT):
          "spdx": "Apache-2.0", "source_id": "project:LICENSE"},
         [("LICENSE", text_bytes(root / "LICENSE", root))],
     ))
-    evidence.extend(native_evidence(root))
-    return write_bundle(output, evidence)
+    evidence.extend(native_evidence(root, platform, openssl, debian_copyright,
+                                    package_query, vcpkg_root))
+    return write_bundle(output, evidence, target)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True,
                         help="new directory for manifest.json and license texts")
+    parser.add_argument("--target", default=TARGET)
+    parser.add_argument("--platform", choices=("macos", "linux", "windows"), default="macos")
+    parser.add_argument("--vcpkg-root", type=Path)
     args = parser.parse_args(argv)
     try:
-        manifest = generate(args.output)
+        target = args.target
+        if args.platform == "windows" and target == TARGET:
+            target = "x86_64-pc-windows-msvc"
+        manifest = generate(args.output, target=target, platform=args.platform,
+                            vcpkg_root=args.vcpkg_root)
     except LicenseError as error:
         print("License collection blocked: " + str(error), file=sys.stderr)
         return 1
