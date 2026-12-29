@@ -1,0 +1,432 @@
+use super::{Attachment, Preview, Transfer};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, copy};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+const LIMIT: u64 = 20 * 1024 * 1024;
+const PREVIEW_LIMIT: u64 = 16 * 1024;
+const CACHE: &str = "Library/Application Support/TeleRush/files";
+const FAILED: &str = "Could not save this attachment to Downloads.";
+const INVALID: &str = "Choose a regular, nonempty file up to 20 MiB.";
+const IMAGE: &str = "Choose a JPEG or PNG up to 10 MiB, or send it as a document.";
+
+fn sanitize_text_field(raw: &str, max_chars: usize) -> Option<Arc<str>> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| Arc::from(trimmed))
+}
+
+pub(super) fn sanitize_file_name(raw: &str) -> Option<Arc<str>> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned = sanitize_text_field(base, 120)?;
+    if matches!(&*cleaned, "." | "..") {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn file_id(file: &Value) -> Option<i32> {
+    i32::try_from(file["id"].as_i64()?)
+        .ok()
+        .filter(|id| *id > 0)
+}
+
+fn size(file: &Value) -> Option<u64> {
+    match file["size"].as_u64()? {
+        0 => file["expected_size"].as_u64(),
+        n => Some(n),
+    }
+}
+
+// When passing only content, the caller must check the enclosing message first.
+pub(super) fn attachment(content: &Value) -> Option<Attachment> {
+    if !content["self_destruct_type"].is_null()
+        || content["self_destruct_in"].as_f64().unwrap_or_default() > 0.0
+        || !content["ephemeral_content"].is_null()
+        || content["is_secret"] == true
+        || content["can_be_saved"] == false
+        || content["has_protected_content"] == true
+    {
+        return None;
+    }
+    let (label, file, file_name, mime_type, dimensions) = match content["@type"].as_str()? {
+        "message" if content["can_be_saved"] == true => {
+            return attachment(&content["content"]);
+        }
+        "messagePhoto" => {
+            let largest = content["photo"]["sizes"]
+                .as_array()?
+                .iter()
+                .max_by_key(|s| {
+                    let w = s["width"].as_u64().unwrap_or_default();
+                    let h = s["height"].as_u64().unwrap_or_default();
+                    w.saturating_mul(h)
+                })?;
+            let w = u32::try_from(largest["width"].as_u64().unwrap_or_default()).unwrap_or(0);
+            let h = u32::try_from(largest["height"].as_u64().unwrap_or_default()).unwrap_or(0);
+            let dims = (w > 0 && h > 0).then_some((w, h));
+            ("Photo", &largest["photo"], None, None, dims)
+        }
+        "messageDocument" => {
+            let doc = &content["document"];
+            let name = doc["file_name"].as_str().and_then(sanitize_file_name);
+            let mime = doc["mime_type"]
+                .as_str()
+                .and_then(|s| sanitize_text_field(s, 80));
+            ("Document", &doc["document"], name, mime, None)
+        }
+        _ => return None,
+    };
+    let size = size(file).unwrap_or_default();
+    let local = &file["local"];
+    let available = (1..=LIMIT).contains(&size)
+        && (local["can_be_downloaded"] == true || local["is_downloading_completed"] == true);
+    Some(Attachment {
+        label: label.into(),
+        file_name,
+        mime_type,
+        dimensions,
+        file_id: file_id(file)?,
+        size,
+        status: if available {
+            Transfer::Available
+        } else {
+            Transfer::Unavailable
+        },
+        saved_path: None,
+    })
+}
+
+// Darwin <sys/fcntl.h>: reject links in *every* path component at open time.
+const O_NOFOLLOW_ANY: i32 = 0x20000000;
+const O_NONBLOCK: i32 = 0x00000004;
+
+fn regular(path: &Path) -> Option<(File, u64)> {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.nlink() == 1 && (1..=LIMIT).contains(&meta.len()))
+        .then_some((file, meta.len()))
+}
+
+pub(super) fn upload(path: &Path, photo: bool) -> Result<Value, &'static str> {
+    let (mut file, len) = regular(path).ok_or(INVALID)?;
+    let local = json!({"@type":"inputFileLocal", "path":path.to_str().ok_or(INVALID)?});
+    if !photo {
+        return Ok(json!({
+            "@type":"inputMessageDocument",
+            "document":{"@type":"inputDocument", "document":local, "disable_content_type_detection":true}
+        }));
+    }
+    let mut header = [0; 16];
+    if len > 10 * 1024 * 1024 || file.read_exact(&mut header).is_err() {
+        return Err(IMAGE);
+    }
+    let ext = path.extension().and_then(|s| s.to_str()).ok_or(IMAGE)?;
+    let valid = match ext.to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => header.starts_with(b"\xff\xd8\xff"),
+        "png" => header == *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
+        _ => false,
+    };
+    if !valid {
+        return Err(IMAGE);
+    }
+    Ok(json!({
+        "@type":"inputMessagePhoto",
+        "photo":{"@type":"inputPhoto", "photo":local, "added_sticker_file_ids":[], "width":0, "height":0}
+    }))
+}
+
+fn export(home: &Path, file: &Value) -> Option<PathBuf> {
+    let path = Path::new(file["local"]["path"].as_str()?);
+    if !home.is_absolute() || !path.starts_with(home.join(CACHE)) {
+        return None;
+    }
+    let (source, len) = regular(path)?;
+    if file["size"].as_u64()? != len {
+        return None;
+    }
+    // Never use the sender's filename, extension, or executable permissions.
+    let nonce = getrandom::u64().ok()?;
+    let dest = home
+        .join("Downloads")
+        .join(format!("TeleRush-{nonce:016x}.download"));
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW_ANY)
+        .open(&dest)
+        .ok()?;
+    if copy(&mut source.take(len), &mut output).ok() != Some(len) {
+        let _ = std::fs::remove_file(dest);
+        return None;
+    }
+    Some(dest)
+}
+
+pub fn is_safe_download_path(path: &Path) -> bool {
+    let Some(home) = std::env::home_dir() else {
+        return false;
+    };
+    is_safe_download_path_in(&home, path)
+}
+
+fn is_safe_download_path_in(home: &Path, path: &Path) -> bool {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let expected_parent = home.join("Downloads");
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent != expected_parent {
+        return false;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("TeleRush-") && name.ends_with(".download"))
+}
+
+pub fn read_text_preview(path: &Path) -> Preview {
+    let Some((file, len)) = regular(path) else {
+        return Preview::Unreadable;
+    };
+    let mut buf = Vec::with_capacity(len.min(PREVIEW_LIMIT) as usize);
+    if file.take(PREVIEW_LIMIT).read_to_end(&mut buf).is_err() {
+        return Preview::Unreadable;
+    }
+    if buf.contains(&0) {
+        return Preview::Binary;
+    }
+    match String::from_utf8(buf) {
+        Ok(content) => Preview::Text {
+            content,
+            truncated: len > PREVIEW_LIMIT,
+        },
+        Err(_) => Preview::Binary,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Transfers {
+    pending: HashSet<i32>,
+}
+
+impl Transfers {
+    pub(super) fn download(&mut self, a: &Attachment) -> Result<Value, &'static str> {
+        if a.status != Transfer::Available
+            || a.file_id <= 0
+            || !(1..=LIMIT).contains(&a.size)
+            || !self.pending.insert(a.file_id)
+        {
+            return Err("Attachment unavailable, already requested, or over 20 MiB.");
+        }
+        Ok(json!({
+            "@type":"downloadFile", "@extra":format!("msg:media:{}", a.file_id),
+            "file_id":a.file_id, "priority":16, "offset":0, "limit":LIMIT, "synchronous":true
+        }))
+    }
+
+    pub(super) fn update(
+        &mut self,
+        v: &Value,
+    ) -> Option<(i32, Transfer, Option<&'static str>, Option<PathBuf>)> {
+        self.handle(v, |file| export(&std::env::home_dir()?, file))
+    }
+
+    fn handle(
+        &mut self,
+        v: &Value,
+        save: impl FnOnce(&Value) -> Option<PathBuf>,
+    ) -> Option<(i32, Transfer, Option<&'static str>, Option<PathBuf>)> {
+        let (id, file, reply) = match v["@type"].as_str()? {
+            "updateFile" => (file_id(&v["file"])?, &v["file"], false),
+            "file" | "error" => {
+                let id = v["@extra"]
+                    .as_str()?
+                    .strip_prefix("msg:media:")?
+                    .parse()
+                    .ok()?;
+                (id, v, true)
+            }
+            _ => return None,
+        };
+        if !self.pending.contains(&id) {
+            return None;
+        }
+        let complete = file["local"]["is_downloading_completed"] == true;
+        if !reply && !complete && size(file).is_none_or(|n| n <= LIMIT) {
+            // The synchronous reply is definitive even if a stale update says inactive.
+            return Some((id, Transfer::Downloading, None, None));
+        }
+        self.pending.remove(&id);
+        if size(file).is_some_and(|n| n > LIMIT) {
+            return Some((
+                id,
+                Transfer::Unavailable,
+                Some("Attachment exceeds 20 MiB."),
+                None,
+            ));
+        }
+        if complete && file["@type"] == "file" && file_id(file) == Some(id) {
+            if let Some(dest) = save(file) {
+                Some((id, Transfer::Saved, Some("Saved to Downloads."), Some(dest)))
+            } else {
+                Some((id, Transfer::Available, Some(FAILED), None))
+            }
+        } else {
+            Some((id, Transfer::Available, Some(FAILED), None))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn sandbox(test: impl FnOnce(&Path)) {
+        let home = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("telerush-media-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&home).unwrap();
+        fs::create_dir_all(home.join(CACHE)).unwrap();
+        fs::create_dir(home.join("Downloads")).unwrap();
+        test(&home);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    fn document() -> Value {
+        json!({"@type":"messageDocument","document":{
+            "file_name":"../../untrusted.command",
+            "document":{"@type":"file","id":7,"size":3,"local":{"can_be_downloaded":true}}
+        }})
+    }
+
+    #[test]
+    fn only_savable_media() {
+        let mut message = json!({"@type":"message","content":document(),"can_be_saved":false});
+        assert!(attachment(&message).is_none());
+        message["can_be_saved"] = json!(true);
+        let doc_att = attachment(&message).unwrap();
+        assert_eq!(doc_att.file_id, 7);
+        assert_eq!(doc_att.file_name.as_deref(), Some("untrusted.command"));
+        message["self_destruct_type"] = json!({"@type":"messageSelfDestructTypeImmediately"});
+        assert!(attachment(&message).is_none());
+        let mut photo = json!({"@type":"messagePhoto","photo":{"sizes":[
+            {"width":20,"height":20,"photo":{"id":1}},
+            {"width":10,"height":10,"photo":{"id":2}}
+        ]}});
+        let photo_att = attachment(&photo).unwrap();
+        assert_eq!(photo_att.file_id, 1);
+        assert_eq!(photo_att.dimensions, Some((20, 20)));
+        photo["is_secret"] = json!(true);
+        assert!(attachment(&photo).is_none());
+        assert!(attachment(&json!({"@type":"messageVideo"})).is_none());
+    }
+
+    #[test]
+    fn uploads_require_regular_files_and_matching_headers() {
+        sandbox(|home| {
+            let path = home.join("test.PNG");
+            fs::write(&path, b"definitely not a PNG").unwrap();
+            assert!(upload(&path, true).is_err());
+            let doc = upload(&path, false).unwrap();
+            assert_eq!(doc["document"]["@type"], "inputDocument");
+            assert_eq!(doc["document"]["document"]["@type"], "inputFileLocal");
+            fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+            let photo = upload(&path, true).unwrap();
+            assert_eq!(photo["photo"]["@type"], "inputPhoto");
+            assert_eq!(photo["photo"]["photo"]["@type"], "inputFileLocal");
+            symlink(&path, home.join("link")).unwrap();
+            assert!(upload(&home.join("link"), false).is_err());
+            assert!(upload(home, false).is_err());
+            File::create(&path).unwrap().set_len(LIMIT + 1).unwrap();
+            assert!(upload(&path, false).is_err());
+        });
+    }
+
+    #[test]
+    fn exact_size_limits_at_selection() {
+        sandbox(|home| {
+            let path = home.join("sample.jpg");
+            fs::write(&path, [0xff, 0xd8, 0xff]).unwrap();
+            let f = OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(10 * 1024 * 1024).unwrap();
+            assert!(upload(&path, true).is_ok());
+            f.set_len(10 * 1024 * 1024 + 1).unwrap();
+            assert!(upload(&path, true).is_err());
+            f.set_len(LIMIT).unwrap();
+            assert!(upload(&path, false).is_ok());
+            f.set_len(LIMIT + 1).unwrap();
+            assert!(upload(&path, false).is_err());
+        });
+    }
+
+    #[test]
+    fn only_explicit_requests_export_once() {
+        sandbox(|home| {
+            let mut transfers = Transfers::default();
+            let mut a = attachment(&document()).unwrap();
+            let path = home.join(CACHE).join("script.command");
+            fs::write(&path, b"abc").unwrap();
+            let mut file = document()["document"]["document"].clone();
+            file["local"] = json!({"is_downloading_completed":true,"path":path});
+            let update = json!({"@type":"updateFile","file":file});
+            let save = |f: &Value| export(home, f);
+            assert!(transfers.handle(&update, save).is_none());
+            let request = transfers.download(&a).unwrap();
+            assert_eq!(request["@extra"], "msg:media:7");
+            assert_eq!(request["limit"], LIMIT);
+            assert!(transfers.download(&a).is_err());
+            assert!(transfers.handle(&update, save).unwrap().1 == Transfer::Saved);
+            file["@extra"] = request["@extra"].clone();
+            assert!(transfers.handle(&file, save).is_none());
+            let mut entries = fs::read_dir(home.join("Downloads")).unwrap();
+            let dest = entries.next().unwrap().unwrap().path();
+            assert_eq!(dest.extension().unwrap(), "download");
+            assert_eq!(fs::read(dest).unwrap(), b"abc");
+            assert!(entries.next().is_none());
+            a.size = LIMIT + 1;
+            assert!(transfers.download(&a).is_err());
+        });
+    }
+
+    #[test]
+    fn rejects_escape_and_linked_directories() {
+        sandbox(|home| {
+            let cache = home.join(CACHE);
+            let outside = home.join("outside");
+            fs::write(&outside, b"abc").unwrap();
+            symlink(home, cache.join("link")).unwrap();
+            let save = |path: &Path| export(home, &json!({"size":3,"local":{"path":path}}));
+            assert!(save(&outside).is_none());
+            assert!(save(&cache.join("../../../../outside")).is_none());
+            assert!(save(&cache.join("link/outside")).is_none());
+            let source = cache.join("source");
+            fs::write(&source, b"abc").unwrap();
+            fs::remove_dir(home.join("Downloads")).unwrap();
+            symlink(&cache, home.join("Downloads")).unwrap();
+            assert!(save(&source).is_none());
+        });
+    }
+}

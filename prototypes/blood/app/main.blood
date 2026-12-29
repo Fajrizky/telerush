@@ -1,0 +1,231 @@
+namespace telerush
+
+priv fn chat_title(chat: u64) -> str { "Chat $chat" }
+
+priv fn message(chat: u64, index: u64) -> str {
+    let body = match (3 * chat + index) % 8 {
+        0 => "OK"
+        1 => "Sampai jumpa besok 👋"
+        2 => "مرحبا بالعالم"
+        3 => "東京で会いましょう 🌸"
+        4 => "[photo] sunset.jpg"
+        5 => "[voice] 00:17"
+        6 => "שלום לכולם"
+        _ => "Please check the updated schedule before the meeting. We moved the afternoon session to the library and added a short break before the final discussion."
+    }
+    "$body ($chat:$index)"
+}
+
+priv struct State {
+    empty: bool = false
+    chat: u64 = 0
+    end: u64 = 100000
+    draft: str = ""
+    sent: Vec<Vec<str>>
+    page: Vec<str>
+    revision: u64 = 0
+}
+
+priv enum Msg {
+    Open { chat: u64 }
+    Older
+    Newer
+    Latest
+    Edit { text: str }
+    Send
+}
+
+priv fn total(s: State) -> u64 { 100000 + s.sent[s.chat].len() }
+
+priv fn start(end: u64) -> u64 {
+    if end > 256 { end - 256 } else { 0 }
+}
+
+priv fn refresh(mut s: State) {
+    s.page.clear()
+    for i in start(s.end)..s.end {
+        if i < 100000 {
+            s.page.push(message(s.chat, i))
+        } else {
+            s.page.push(s.sent[s.chat][i - 100000].clone())
+        }
+    }
+    s.revision += 1
+}
+
+priv fn initial(empty: bool) -> State {
+    let s = State { empty, sent: [], page: [] }
+    if !empty {
+        for _i in 0..1000 { s.sent.push([]) }
+        refresh(mut s)
+    }
+    move s
+}
+
+priv fn update(mut s: State, move msg: Msg) {
+    match move msg {
+        .Open { chat } => {
+            if s.chat != chat { s.draft = "" }
+            s.chat = chat
+            s.end = total(s)
+        }
+        .Older => {
+            if s.end <= 256 { return }
+            s.end -= 256
+        }
+        .Newer => {
+            if s.end == total(s) { return }
+            s.end += 256
+        }
+        .Latest => s.end = total(s)
+        .Edit { text } => {
+            s.draft = move text
+            return
+        }
+        .Send => {
+            let text = s.draft.trim()
+            if text.is_empty() { return }
+            s.sent[s.chat].push(move text)
+            s.draft = ""
+            s.end = total(s)
+        }
+    }
+    refresh(mut s)
+}
+
+priv fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let rail = v.style(ui.Style { bg: ink(0x162533) })
+    let heading = v.style(ui.Style { color: ink(0x78e4cf), font: ui.Font { size_pt: 22.0 } })
+    let normal = ui.Style {
+        radius: 9.0, bg: ink(0x162533), hover_bg: ink(0x273b4a),
+        color: ink(0xd1dfeb), font: ui.Font { size_pt: 15.0 }
+    }
+    let idle = v.style(normal)
+    let active = v.style(ui.Style { bg: ink(0x245556), color: ink(0xadffee), ..normal })
+    v.col("sidebar", ui.Box {
+        w: .Fixed { pt: 202.0 }, h: .Fill, style: rail, pad: ui.Insets.all(14.0), gap: 12.0
+    }) { mut v =>
+        v.label_styled("TeleRush", heading)
+        v.label("1,000 chats")
+        v.scroll("chats", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+            for chat in 0..1000 {
+                let st = if chat == s.chat { active } else { idle }
+                v.button_box("c$chat", chat_title(chat), .Fill, .Fixed { pt: 38.0 }, st, .Open { chat })
+            }
+        }
+    }
+}
+
+priv fn history(s: State, mut v: ui.View<Msg>) {
+    let base = ui.Style { bg: ink(0x203240), radius: 12.0, pad: ui.Insets.xy(14.0, 10.0) }
+    let incoming = v.style(base)
+    let outgoing = v.style(ui.Style { bg: ink(0x155651), ..base })
+    let text = v.style(ui.Style { color: ink(0xecf4fa), font: ui.Font { size_pt: 15.0 } })
+    let width = v.width()
+    v.scroll("history${s.revision}", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+        for offset in 0..s.page.len() {
+            let i = s.page.len() - offset - 1
+            let mine = start(s.end) + i >= 100000 || i % 3 == 1
+            let bubble = if mine { outgoing } else { incoming }
+            let align: ui.Align = if mine { .End } else { .Start }
+            v.col_ix(i, ui.Box { align }) { mut v =>
+                v.col("bubble", ui.Box { w: .Hug, style: bubble, gap: 4.0 }) { mut v =>
+                    let limit: u64 = if width < 820.0 { 34 } else { 60 }
+                    let line: str = ""
+                    for word in s.page[i].split(" ") {
+                        if !line.is_empty() && line.len() + word.len() > limit {
+                            v.label_styled(line, text)
+                            line = ""
+                        }
+                        if !line.is_empty() { line.push(" ") }
+                        line.push(word)
+                    }
+                    v.label_styled(line, text)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let canvas = v.style(ui.Style { bg: ink(0x0d1924) })
+    v.row("root", ui.Box { h: .Fill, style: canvas }) { mut v =>
+        if !s.empty {
+            sidebar(s, mut v)
+            v.col("thread", ui.Box { h: .Fill, pad: ui.Insets.all(20.0), gap: 16.0 }) { mut v =>
+                let heading = v.style(ui.Style { font: ui.Font { size_pt: 21.0 }, color: ink(0xf7fcff) })
+                let caption = v.style(ui.Style { color: ink(0xa2baca), font: ui.Font { size_pt: 13.0 } })
+                v.row("navigation", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("info", ui.Box { gap: 4.0 }) { mut v =>
+                        v.label_styled(chat_title(s.chat), heading)
+                        v.label_styled("${start(s.end) + 1}–${s.end} of ${total(s)}   ·   Newest first", caption)
+                    }
+                    if s.end > 256 { v.button("older", "Older", .Older) }
+                    if s.end < total(s) {
+                        v.button("newer", "Newer", .Newer)
+                        v.button("latest", "Latest", .Latest)
+                    }
+                }
+                history(s, mut v)
+                v.row("compose", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.field("draft", "Message", s.draft, ui.FieldSpec {}) { move text => Msg.Edit { text: move text } }
+                    let send = v.style(ui.Style {
+                        radius: 9.0, bg: ink(0x78e4cf), hover_bg: ink(0x9ff6e4), color: ink(0x103339)
+                    })
+                    v.button_box("send", "Send", .Fixed { pt: 86.0 }, .Fixed { pt: 36.0 }, send, .Send)
+                }
+            }
+        }
+    }
+    if !s.empty { v.key(.Enter, ui.Mods {}, .Send) }
+}
+
+priv fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    update(mut s, move msg)
+}
+
+priv extern service Tdlib {
+    fn probe() -> i32 = "telerush_tdlib_probe";
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    let check = args.contains("--tdlib-check")
+    if check || args.contains("--tdlib") {
+        let result = provide { Tdlib } { Tdlib.probe() }
+        if result != 0 { return 1 }
+        if check { return 0 }
+    }
+    let empty = args.contains("--empty")
+    provide { ui.WindowHost } {
+        ui.app.run("TeleRush · Blood", 1000.0, 700.0, initial(empty), draw, on)
+    }
+}
+
+test "fixture vectors" {
+    assert chat_title(0) == "Chat 0"
+    assert chat_title(999) == "Chat 999"
+    assert message(0, 0) == "OK (0:0)"
+    assert message(0, 2) == "مرحبا بالعالم (0:2)"
+    assert message(1, 0) == "東京で会いましょう 🌸 (1:0)"
+    assert message(999, 99999) == "[photo] sunset.jpg (999:99999)"
+}
+
+test "history and local sends" {
+    let s = initial(false)
+    assert s.page.len() == 256 && s.page[0] == message(0, 99744)
+    update(mut s, .Older)
+    assert s.end == 99744
+    update(mut s, .Newer)
+    assert s.end == 100000
+    update(mut s, .Edit { text: "Hello" })
+    update(mut s, .Send)
+    assert s.page[255] == "Hello"
+    update(mut s, .Open { chat: 999 })
+    assert s.page[255] == message(999, 99999)
+    update(mut s, .Open { chat: 0 })
+    assert s.page[255] == "Hello"
+    assert initial(true).page.is_empty()
+}

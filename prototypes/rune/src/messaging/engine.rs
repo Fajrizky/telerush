@@ -1,0 +1,854 @@
+use super::{Chat, Message, Request, Snapshot, media, notifications::Alerts};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+
+const PAGE: usize = 50;
+const WINDOW: usize = 300;
+const CHAT_LIMIT: usize = 4096;
+const USER_LIMIT: usize = 8192;
+
+fn kind(v: &Value) -> &str {
+    v["@type"].as_str().unwrap_or_default()
+}
+
+fn number(v: &Value) -> i64 {
+    // TDLib serializes int64 (not int53) as decimal strings.
+    v.as_i64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .unwrap_or_default()
+}
+
+fn string(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn text(content: &Value) -> &str {
+    if kind(content) == "messageText" {
+        return string(&content["text"]["text"]);
+    }
+    let caption = string(&content["caption"]["text"]);
+    if !caption.is_empty() {
+        return caption;
+    }
+    match kind(content) {
+        "messagePhoto" => "Photo",
+        "messageDocument" => "Document",
+        "messageVideo" => "Video",
+        "messageVideoNote" => "Video message",
+        "messageVoiceNote" => "Voice message",
+        "messageAudio" => "Audio",
+        "messageSticker" => "Sticker",
+        "messageAnimation" => "Animation",
+        "messagePoll" => "Poll",
+        "messageCall" => "Call",
+        "messageLocation" => "Location",
+        "messageContact" => "Contact",
+        _ => "Unsupported message",
+    }
+}
+
+fn preview(content: &Value) -> Arc<str> {
+    text(content).chars().take(120).collect::<String>().into()
+}
+
+#[derive(Default)]
+struct Conversation {
+    row: Chat,
+    order: i64,
+    last_id: i64,
+    last_read_outbox_id: i64,
+    private: bool,
+    protected: bool,
+    muted: Option<bool>,
+    typing_since: Option<Instant>,
+}
+
+impl Conversation {
+    fn permissions(&mut self, p: &Value) {
+        self.row.can_send = p["can_send_basic_messages"] == true;
+        self.row.can_photo = p["can_send_photos"] == true;
+        self.row.can_document = p["can_send_documents"] == true;
+    }
+
+    fn settings(&mut self, s: &Value) {
+        self.muted = (s["use_default_mute_for"] == false).then(|| number(&s["mute_for"]) > 0);
+    }
+
+    fn positions(&mut self, v: &Value) {
+        self.order = list(&v["positions"])
+            .iter()
+            .find(|p| kind(&p["list"]) == "chatListMain")
+            .map_or(0, |p| number(&p["order"]));
+    }
+
+    fn last(&mut self, message: &Value) {
+        self.last_id = number(&message["id"]);
+        if self.last_id == 0 {
+            self.row.preview = Arc::default();
+            self.row.last_date = 0;
+            self.row.last_outgoing = false;
+            self.row.last_read = false;
+        } else {
+            self.row.preview = preview(&message["content"]);
+            self.row.last_date = number(&message["date"]);
+            self.row.last_outgoing = message["is_outgoing"] == true;
+            self.row.last_read = self.row.last_outgoing && self.last_id <= self.last_read_outbox_id;
+        }
+    }
+}
+
+struct Entry {
+    row: Message,
+    user: i64,
+    sender_chat: i64,
+    savable: bool,
+}
+
+impl Entry {
+    fn new(v: &Value) -> Self {
+        let state = kind(&v["sending_state"]);
+        let savable = v["can_be_saved"] == true
+            && v["self_destruct_type"].is_null()
+            && v["ephemeral_content"].is_null()
+            && v["is_secret"] != true
+            && v["has_protected_content"] != true
+            && v["self_destruct_in"].as_f64().unwrap_or_default() == 0.0;
+        Self {
+            row: Message {
+                id: number(&v["id"]),
+                date: number(&v["date"]),
+                edited: number(&v["edit_date"]) > 0,
+                outgoing: v["is_outgoing"] == true,
+                pending: state == "messageSendingStatePending",
+                failed: state == "messageSendingStateFailed",
+                text: text(&v["content"]).into(),
+                attachment: savable.then(|| media::attachment(v)).flatten(),
+                ..Default::default()
+            },
+            user: number(&v["sender_id"]["user_id"]),
+            sender_chat: number(&v["sender_id"]["chat_id"]),
+            savable,
+        }
+    }
+
+    fn edit(&mut self, content: &Value) {
+        self.row.text = text(content).into();
+        self.row.attachment = if self.savable {
+            media::attachment(&json!({"@type":"message", "can_be_saved":true, "content":content}))
+        } else {
+            None
+        };
+    }
+}
+
+struct History {
+    tag: String,
+    before: i64,
+    // A history response can predate a deletion or edit on the update stream.
+    changes: HashMap<i64, Option<Value>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Engine {
+    chats: BTreeMap<i64, Conversation>,
+    users: BTreeMap<i64, Arc<str>>,
+    active: Option<i64>,
+    messages: BTreeMap<i64, Entry>,
+    history: Option<History>,
+    older: bool,
+    detached: bool,
+    retired: VecDeque<(i64, i64)>,
+    loading: Option<String>,
+    more: bool,
+    next: u64,
+    requests: Vec<Value>,
+    typed: Option<Instant>,
+    transfers: media::Transfers,
+    alerts: Alerts,
+    muted_groups: bool,
+    muted_private: bool,
+    notifications: bool,
+    setting: Option<String>,
+    notice: Option<&'static str>,
+    dirty: bool,
+    published: Option<Instant>,
+}
+
+impl Engine {
+    fn queue(&mut self, purpose: &str, mut v: Value) -> String {
+        self.next += 1;
+        let tag = format!("msg:{purpose}:{}", self.next);
+        v["@extra"] = Value::String(tag.clone());
+        self.requests.push(v);
+        tag
+    }
+
+    pub fn take_requests(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.requests)
+    }
+
+    pub fn start(&mut self) {
+        self.more = true;
+        self.request(Request::MoreChats);
+    }
+
+    fn warn(&mut self, notice: &'static str) {
+        self.notice = Some(notice);
+        self.dirty = true;
+    }
+
+    fn close(&mut self) {
+        if let Some(chat) = self.active.take() {
+            self.queue("close", json!({"@type":"closeChat","chat_id":chat}));
+        }
+        self.messages.clear();
+        self.history = None;
+        self.older = false;
+        self.detached = false;
+        self.typed = None;
+        self.dirty = true;
+    }
+
+    fn load(&mut self, chat: i64, before: i64) {
+        let tag = self.queue(
+            "history",
+            json!({
+                "@type":"getChatHistory","chat_id":chat,"from_message_id":before,
+                "offset":0,"limit":PAGE,"only_local":false
+            }),
+        );
+        if before == 0 {
+            self.messages.clear();
+            self.detached = false;
+            self.older = false;
+        }
+        self.history = Some(History {
+            tag,
+            before,
+            changes: HashMap::new(),
+        });
+        self.dirty = true;
+    }
+
+    fn send(&mut self, chat: i64, content: Value) {
+        if self.detached {
+            self.load(chat, 0);
+        }
+        self.queue(
+            "send",
+            json!({
+                "@type":"sendMessage","chat_id":chat,"input_message_content":content
+            }),
+        );
+    }
+
+    fn target(&self, chat: i64) -> Option<&Conversation> {
+        self.chats
+            .get(&chat)
+            .filter(|c| self.active == Some(chat) && c.order > 0)
+    }
+
+    pub fn request(&mut self, request: Request) {
+        match request {
+            Request::MoreChats if self.more && self.loading.is_none() => {
+                self.loading = Some(self.queue(
+                    "chats",
+                    json!({
+                        "@type":"loadChats","chat_list":{"@type":"chatListMain"},"limit":PAGE
+                    }),
+                ));
+                self.dirty = true;
+            }
+            Request::Open(chat)
+                if self.chats.get(&chat).is_some_and(|c| c.order > 0)
+                    && self.active != Some(chat) =>
+            {
+                self.close();
+                self.active = Some(chat);
+                self.queue("open", json!({"@type":"openChat","chat_id":chat}));
+                self.load(chat, 0);
+            }
+            Request::Close => self.close(),
+            Request::Older(chat)
+                if self.active == Some(chat) && self.older && self.history.is_none() =>
+            {
+                if let Some(&id) = self.messages.keys().next() {
+                    self.load(chat, id);
+                } else {
+                    self.load(chat, 0);
+                }
+            }
+            Request::Latest(chat) if self.active == Some(chat) => self.load(chat, 0),
+            Request::Send { chat, text } => {
+                if !self.target(chat).is_some_and(|c| c.row.can_send) {
+                    self.warn("Cannot send a message to this chat.");
+                } else if text.trim().is_empty() || text.chars().count() > 4096 {
+                    self.warn("Enter a message of up to 4096 characters.");
+                } else {
+                    self.send(chat, json!({
+                        "@type":"inputMessageText","text":{"@type":"formattedText","text":text,"entities":[]},
+                        "clear_draft":false
+                    }));
+                }
+            }
+            Request::Edit {
+                chat,
+                message,
+                text,
+            } => {
+                let editable = self.target(chat).is_some_and(|c| c.row.can_send)
+                    && self
+                        .messages
+                        .get(&message)
+                        .is_some_and(|m| m.row.outgoing && !m.row.pending && !m.row.failed);
+                if !editable {
+                    self.warn("Cannot edit this message.");
+                } else if text.trim().is_empty() || text.chars().count() > 4096 {
+                    self.warn("Enter a message of up to 4096 characters.");
+                } else {
+                    self.queue(
+                        "edit",
+                        json!({
+                            "@type":"editMessageText",
+                            "chat_id":chat,
+                            "message_id":message,
+                            "input_message_content":{
+                                "@type":"inputMessageText",
+                                "text":{"@type":"formattedText","text":text,"entities":[]},
+                                "clear_draft":false
+                            }
+                        }),
+                    );
+                }
+            }
+            Request::Delete { chat, message } => {
+                let deletable = self.target(chat).is_some()
+                    && self
+                        .messages
+                        .get(&message)
+                        .is_some_and(|m| m.row.outgoing && !m.row.pending && !m.row.failed);
+                if !deletable {
+                    self.warn("Cannot delete this message.");
+                } else {
+                    self.queue(
+                        "delete",
+                        json!({
+                            "@type":"deleteMessages",
+                            "chat_id":chat,
+                            "message_ids":[message],
+                            "revoke":true
+                        }),
+                    );
+                }
+            }
+            Request::Attach { chat, path, photo } => {
+                if !self.target(chat).is_some_and(|c| {
+                    if photo {
+                        c.row.can_photo
+                    } else {
+                        c.row.can_document
+                    }
+                }) {
+                    self.warn("Cannot send this attachment to this chat.");
+                    return;
+                }
+                match media::upload(&path, photo) {
+                    Ok(content) => self.send(chat, content),
+                    Err(note) => self.warn(note),
+                }
+            }
+            Request::Download { chat, message } => {
+                if !self.target(chat).is_some_and(|c| !c.protected) {
+                    self.warn("Download unavailable.");
+                    return;
+                }
+                let Some(a) = self
+                    .messages
+                    .get_mut(&message)
+                    .and_then(|m| m.row.attachment.as_mut())
+                else {
+                    self.warn("Download unavailable.");
+                    return;
+                };
+                match self.transfers.download(a) {
+                    Ok(v) => {
+                        a.status = super::Transfer::Downloading;
+                        self.requests.push(v);
+                        self.dirty = true;
+                    }
+                    Err(note) => self.warn(note),
+                }
+            }
+            Request::Typing(chat)
+                if self.target(chat).is_some_and(|c| c.row.can_send)
+                    && self
+                        .typed
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) =>
+            {
+                self.typed = Some(Instant::now());
+                self.queue("typing", json!({
+                    "@type":"sendChatAction","chat_id":chat,"action":{"@type":"chatActionTyping"}
+                }));
+            }
+            Request::Read { chat, ids } if self.target(chat).is_some() => {
+                let mut visible = Vec::new();
+                for id in ids {
+                    if self
+                        .messages
+                        .get(&id)
+                        .is_some_and(|m| !m.row.outgoing && !m.row.pending && !m.row.failed)
+                        && !visible.contains(&id)
+                    {
+                        visible.push(id);
+                    }
+                }
+                for chunk in visible.chunks(100) {
+                    self.queue(
+                        "read",
+                        json!({
+                            "@type":"viewMessages","chat_id":chat,"message_ids":chunk,
+                            "source":{"@type":"messageSourceChatHistory"},"force_read":false
+                        }),
+                    );
+                }
+            }
+            Request::Notifications(enabled) => {
+                if let Err(note) = self.alerts.set_enabled(enabled) {
+                    self.warn(note);
+                    return;
+                }
+                self.notifications = enabled;
+                self.setting = Some(self.queue(
+                    "alerts",
+                    json!({
+                        "@type":"setOption","name":"notification_group_count_max",
+                        "value":{"@type":"optionValueInteger","value":if enabled {5} else {0}}
+                    }),
+                ));
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn add_chat(&mut self, v: &Value) {
+        let id = number(&v["id"]);
+        let ty = &v["type"];
+        let private = match kind(ty) {
+            "chatTypePrivate" => true,
+            "chatTypeBasicGroup" => false,
+            "chatTypeSupergroup" if ty["is_channel"] == false => false,
+            _ => return,
+        };
+        if id == 0 {
+            return;
+        }
+        let mut c = Conversation {
+            row: Chat {
+                id,
+                title: string(&v["title"]).into(),
+                unread: number(&v["unread_count"]).max(0) as u32,
+                ..Default::default()
+            },
+            last_read_outbox_id: number(&v["last_read_outbox_message_id"]),
+            private,
+            protected: v["has_protected_content"] == true,
+            ..Default::default()
+        };
+        c.permissions(&v["permissions"]);
+        c.settings(&v["notification_settings"]);
+        c.positions(v);
+        c.last(&v["last_message"]);
+        self.chats.insert(id, c);
+        if self.chats.len() > CHAT_LIMIT {
+            let victim = self
+                .chats
+                .values()
+                .filter(|c| Some(c.row.id) != self.active)
+                .min_by_key(|c| (c.order, c.row.id))
+                .map(|c| c.row.id);
+            if let Some(id) = victim {
+                self.chats.remove(&id);
+            }
+            self.more = false;
+            self.warn("Chat limit reached. Only recent chats are shown.");
+        }
+        self.dirty = true;
+    }
+
+    fn chat_update(&mut self, v: &Value) {
+        let id = number(&v["chat_id"]);
+        let Some(c) = self.chats.get_mut(&id) else {
+            return;
+        };
+        match kind(v) {
+            "updateChatTitle" => c.row.title = string(&v["title"]).into(),
+            "updateChatPermissions" => c.permissions(&v["permissions"]),
+            "updateChatHasProtectedContent" => c.protected = v["has_protected_content"] == true,
+            "updateChatNotificationSettings" => c.settings(&v["notification_settings"]),
+            "updateChatReadInbox" => c.row.unread = number(&v["unread_count"]).max(0) as u32,
+            "updateChatReadOutbox" => {
+                c.last_read_outbox_id = c
+                    .last_read_outbox_id
+                    .max(number(&v["last_read_outbox_message_id"]));
+                c.row.last_read =
+                    c.row.last_outgoing && c.last_id > 0 && c.last_id <= c.last_read_outbox_id;
+            }
+            "updateChatPosition" if kind(&v["position"]["list"]) == "chatListMain" => {
+                c.order = number(&v["position"]["order"]);
+            }
+            "updateChatRemovedFromList" if kind(&v["chat_list"]) == "chatListMain" => c.order = 0,
+            "updateChatLastMessage" => {
+                c.last(&v["last_message"]);
+                c.positions(v);
+            }
+            "updateChatDraftMessage" => c.positions(v),
+            "updateChatAction" => {
+                c.row.typing = kind(&v["action"]) == "chatActionTyping";
+                c.typing_since = c.row.typing.then(Instant::now);
+            }
+            _ => return,
+        }
+        if c.order == 0 && self.active == Some(id) {
+            self.close();
+        }
+        self.dirty = true;
+    }
+
+    fn remember(&mut self, id: i64, content: Option<&Value>) {
+        if let Some(h) = &mut self.history {
+            if h.changes.len() >= WINDOW {
+                self.history = None;
+                self.warn("History changed. Reload the conversation.");
+            } else {
+                h.changes.insert(id, content.cloned());
+            }
+        }
+    }
+
+    fn remove(&mut self, chat: i64, id: i64) {
+        if id == 0 {
+            return;
+        }
+        if let Some(c) = self.chats.get_mut(&chat)
+            && c.last_id == id
+        {
+            c.last(&Value::Null);
+            self.dirty = true;
+        }
+        if self.active == Some(chat) {
+            self.messages.remove(&id);
+            self.remember(id, None);
+            self.dirty = true;
+        }
+        if self.retired.len() == WINDOW {
+            self.retired.pop_front();
+        }
+        self.retired.push_back((chat, id));
+    }
+
+    fn edit(&mut self, v: &Value) {
+        let chat = number(&v["chat_id"]);
+        let id = number(&v["message_id"]);
+        let content = &v["new_content"];
+        if let Some(c) = self.chats.get_mut(&chat)
+            && c.last_id == id
+        {
+            c.row.preview = preview(content);
+            self.dirty = true;
+        }
+        if self.active == Some(chat) {
+            self.remember(id, Some(content));
+            if let Some(m) = self.messages.get_mut(&id) {
+                m.edit(content);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn live(&mut self, v: &Value, old: i64, failed: bool) {
+        let chat = number(&v["chat_id"]);
+        let id = number(&v["id"]);
+        if id == 0 || !v["scheduling_state"].is_null() || self.retired.contains(&(chat, id)) {
+            return;
+        }
+        if old != 0 && old != id {
+            self.remove(chat, old);
+        }
+        if let Some(c) = self.chats.get_mut(&chat)
+            && (id > c.last_id || (id == c.last_id && old != 0))
+        {
+            c.last(v);
+            self.dirty = true;
+        }
+        if self.active != Some(chat) || (self.detached && !self.messages.contains_key(&id)) {
+            return;
+        }
+        if old == 0 && self.messages.contains_key(&id) {
+            return;
+        }
+        let mut m = Entry::new(v);
+        if failed {
+            m.row.pending = false;
+            m.row.failed = true;
+        }
+        self.messages.insert(id, m);
+        if self.messages.len() > WINDOW {
+            self.messages.pop_first();
+            self.older = true;
+        }
+        self.dirty = true;
+    }
+
+    fn apply_history(&mut self, v: &Value, h: History) {
+        self.dirty = true;
+        if kind(v) != "messages" {
+            self.warn("Could not load history. Try again.");
+            return;
+        }
+        let mut advanced = false;
+        for raw in list(&v["messages"]) {
+            let id = number(&raw["id"]);
+            if id == 0
+                || self.active != Some(number(&raw["chat_id"]))
+                || (h.before != 0 && id >= h.before)
+                || !raw["scheduling_state"].is_null()
+            {
+                continue;
+            }
+            if matches!(h.changes.get(&id), Some(None)) {
+                continue;
+            }
+            advanced = true;
+            self.messages.entry(id).or_insert_with(|| {
+                let mut m = Entry::new(raw);
+                if let Some(Some(content)) = h.changes.get(&id) {
+                    m.edit(content);
+                }
+                m
+            });
+        }
+        self.older = advanced;
+        while self.messages.len() > WINDOW {
+            if h.before == 0 {
+                self.messages.pop_first();
+                self.older = true;
+            } else {
+                self.messages.pop_last();
+                self.detached = true;
+            }
+        }
+    }
+
+    fn reply(&mut self, tag: &str, v: &Value) {
+        if self.loading.as_deref() == Some(tag) {
+            self.loading = None;
+            if kind(v) == "error" {
+                if number(&v["code"]) == 404 {
+                    self.more = false;
+                } else {
+                    self.warn("Could not load more chats. Try again.");
+                }
+            }
+            self.dirty = true;
+        } else if self.history.as_ref().is_some_and(|h| h.tag == tag) {
+            if let Some(h) = self.history.take() {
+                self.apply_history(v, h);
+            }
+        } else if tag.starts_with("msg:send:") {
+            match kind(v) {
+                "message" => self.live(v, 0, false),
+                "error" => self.warn("Message not sent. Check chat permissions and try again."),
+                _ => {}
+            }
+        } else if self.setting.as_deref() == Some(tag) {
+            self.setting = None;
+            if kind(v) == "error" {
+                self.notifications = false;
+                let _ = self.alerts.set_enabled(false);
+                self.warn("Could not update notification settings. Alerts are off.");
+            }
+        }
+    }
+
+    pub fn update(&mut self, v: &Value) {
+        let tag = string(&v["@extra"]);
+        if tag.starts_with("msg:media:") || kind(v) == "updateFile" {
+            if let Some((file, status, note, saved_path)) = self.transfers.update(v) {
+                for m in self.messages.values_mut() {
+                    if let Some(a) = &mut m.row.attachment
+                        && a.file_id == file
+                    {
+                        a.status = status;
+                        if saved_path.is_some() {
+                            a.saved_path = saved_path.clone();
+                        }
+                        self.dirty = true;
+                    }
+                }
+                if let Some(note) = note {
+                    self.warn(note);
+                }
+            }
+            return;
+        }
+        if tag.starts_with("msg:") {
+            self.reply(tag, v);
+            return;
+        }
+        match kind(v) {
+            "updateNewChat" => self.add_chat(&v["chat"]),
+            "updateUser" => {
+                let u = &v["user"];
+                let id = number(&u["id"]);
+                let name = format!("{} {}", string(&u["first_name"]), string(&u["last_name"]));
+                if self.users.len() >= USER_LIMIT && !self.users.contains_key(&id) {
+                    self.users.pop_first();
+                }
+                self.users.insert(id, name.trim().into());
+                self.dirty |= self.messages.values().any(|m| m.user == id);
+            }
+            "updateNewMessage" => self.live(&v["message"], 0, false),
+            "updateMessageSendSucceeded" | "updateMessageSendFailed" => {
+                let failed = kind(v) == "updateMessageSendFailed";
+                self.live(&v["message"], number(&v["old_message_id"]), failed);
+                if failed {
+                    self.warn("Message not sent.");
+                }
+            }
+            "updateMessageContent" => self.edit(v),
+            "updateMessageEdited" => {
+                if self.active == Some(number(&v["chat_id"]))
+                    && let Some(m) = self.messages.get_mut(&number(&v["message_id"]))
+                {
+                    m.row.edited = number(&v["edit_date"]) > 0;
+                    self.dirty = true;
+                }
+            }
+            "updateDeleteMessages" if v["from_cache"] != true => {
+                for id in list(&v["message_ids"]) {
+                    self.remove(number(&v["chat_id"]), number(id));
+                }
+            }
+            "updateScopeNotificationSettings" => {
+                let mute = number(&v["notification_settings"]["mute_for"]) > 0;
+                match kind(&v["scope"]) {
+                    "notificationSettingsScopePrivateChats" => self.muted_private = mute,
+                    "notificationSettingsScopeGroupChats" => self.muted_groups = mute,
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            "updateNotification" | "updateNotificationGroup" => {
+                let note = self.alerts.update(v, |id| {
+                    self.active != Some(id)
+                        && self.chats.get(&id).is_some_and(|c| {
+                            c.order > 0
+                                && !c.muted.unwrap_or(if c.private {
+                                    self.muted_private
+                                } else {
+                                    self.muted_groups
+                                })
+                        })
+                });
+                if let Some(note) = note {
+                    self.warn(note);
+                }
+            }
+            t if t.starts_with("updateChat") => self.chat_update(v),
+            _ => {}
+        }
+    }
+
+    pub fn tick(&mut self) {
+        for c in self.chats.values_mut() {
+            if c.typing_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(6))
+            {
+                c.typing_since = None;
+                c.row.typing = false;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn snapshot(&mut self) -> Option<Snapshot> {
+        if !self.dirty
+            || self
+                .published
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(50))
+        {
+            return None;
+        }
+        let mut chats: Vec<_> = self.chats.values().filter(|c| c.order > 0).collect();
+        chats.sort_unstable_by_key(|c| std::cmp::Reverse((c.order, c.row.id)));
+        let active_read_outbox = self
+            .active
+            .and_then(|id| self.chats.get(&id))
+            .map_or(0, |c| c.last_read_outbox_id);
+        let messages = self
+            .messages
+            .values()
+            .map(|entry| {
+                let mut m = entry.row.clone();
+                m.read =
+                    m.outgoing && !m.pending && !m.failed && m.id > 0 && m.id <= active_read_outbox;
+                m.sender = if m.outgoing {
+                    "You".into()
+                } else {
+                    self.users
+                        .get(&entry.user)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .or_else(|| {
+                            self.chats
+                                .get(&entry.sender_chat)
+                                .map(|c| c.row.title.clone())
+                        })
+                        .or_else(|| {
+                            self.chats
+                                .get(&self.active?)
+                                .filter(|c| c.private)
+                                .map(|c| c.row.title.clone())
+                        })
+                        .unwrap_or_else(|| "Unknown sender".into())
+                };
+                m
+            })
+            .collect();
+        self.dirty = false;
+        self.published = Some(Instant::now());
+        Some(Snapshot {
+            chats: chats
+                .into_iter()
+                .map(|c| {
+                    let mut row = c.row.clone();
+                    row.muted = c.muted.unwrap_or(if c.private {
+                        self.muted_private
+                    } else {
+                        self.muted_groups
+                    });
+                    row
+                })
+                .collect(),
+            active: self.active,
+            messages,
+            loading_chats: self.loading.is_some(),
+            loading_history: self.history.is_some(),
+            more_chats: self.more,
+            more_history: self.older,
+            detached: self.detached,
+            notifications: self.notifications,
+            notice: self.notice.take(),
+        })
+    }
+}

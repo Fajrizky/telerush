@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    # Runs synthetic offline unit tests only. Never invoke `--login` or connect to Telegram in CI.
+    runs-on: macos-15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rune formatting
+        run: cargo fmt --manifest-path prototypes/rune/Cargo.toml -- --check
+
+      - name: Test Rune
+        run: cargo test --locked --manifest-path prototypes/rune/Cargo.toml
+
+      - name: Test fixtures
+        run: cargo test --locked --manifest-path fixtures/Cargo.toml
+
+      - name: Test benchmarks
+        run: python3 -B -m unittest discover -s benchmarks
+
+      - name: Test release tooling
+        run: python3 -B -m unittest discover -s release
+
+      - name: Check TDLib build script syntax
+        run: bash -n native/tdlib/build.sh
