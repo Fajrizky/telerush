@@ -1064,6 +1064,87 @@ impl State {
         });
     }
 
+    fn open_message_context_menu(
+        &mut self,
+        chat: usize,
+        index: usize,
+        anchor: rune::PointerPress,
+        tx: &mut Tx,
+    ) {
+        let mine = is_outgoing(index);
+        let (body, _) = message_body_and_quote(self, chat, index);
+        let attachment = if index < HISTORY {
+            fixture_attachment(chat, index)
+        } else {
+            self.sent
+                .get(&chat)
+                .and_then(|v| v.get(index - HISTORY))
+                .and_then(|m| m.attachment.clone())
+        };
+        let sender = if mine {
+            "You".to_owned()
+        } else {
+            chat_title_for(self, chat)
+        };
+        let snippet = make_snippet(&body);
+        let writable = !demo_is_channel(chat)
+            && !(demo_is_community(chat)
+                && self
+                    .active_demo_topic
+                    .is_some_and(|tid| DEMO_TOPICS.iter().any(|t| t.id == tid && t.closed)));
+        let mut menu = PopupMenu::new();
+        if writable {
+            menu = menu.item(PopupItem::new("reply", "Reply"));
+        }
+        if !body.is_empty() {
+            menu = menu.item(PopupItem::new("copy", "Copy text"));
+        }
+        if let Some(att) = &attachment {
+            let _ = att;
+            menu = menu.item(PopupItem::new("view", "View attachment"));
+        }
+        if mine && writable {
+            menu = menu
+                .separator()
+                .item(PopupItem::new("edit", "Edit"))
+                .item(PopupItem::new("delete", "Delete"));
+        }
+        if menu.entries.is_empty() {
+            return;
+        }
+        let body_clone = body.clone();
+        tx.popup_menu(menu, anchor, move |s: &mut State, picked, tx| {
+            let Some(action) = picked else {
+                return;
+            };
+            match action {
+                "reply" => {
+                    s.reply_to = Some(ReplyQuote {
+                        sender: sender.clone(),
+                        snippet: snippet.clone(),
+                    });
+                    s.selected_message = None;
+                    tx.focus(field_key(chat), true);
+                }
+                "copy" => {
+                    tx.copy(body_clone.clone());
+                    s.copied_index = Some(index);
+                }
+                "edit" => s.start_edit(index, body_clone.clone(), tx),
+                "delete" => {
+                    s.selected_message = Some(index);
+                    s.confirm_delete = Some(index);
+                }
+                "view" => {
+                    if let Some(att) = attachment.clone() {
+                        s.open_viewer(att, format!("view-attachment-{index}"), tx);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
     fn send(&mut self, tx: &mut Tx) {
         let Some(chat) = self.selected else {
             return;
@@ -3688,6 +3769,9 @@ impl Style {
                 } else {
                     Some(index)
                 };
+            })
+            .on_secondary_press(move |s: &mut State, p, tx: &mut Tx| {
+                s.open_message_context_menu(chat, index, p, tx);
             });
         if is_selected {
             item = item.on_escape(|s: &mut State, _| s.selected_message = None);
@@ -5893,6 +5977,21 @@ mod tests {
         rt.resolve_popup(Some("archive")).unwrap();
         frame(&mut rt);
         assert!(rt.state.archived.contains(&1));
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
+
+    #[test]
+    fn bubble_right_click_context_menu() {
+        let mut rt = demo(false, (1000.0, 700.0), false);
+        let bubble_key = format!("bubble-{}", HISTORY - 1);
+        let (x, y) = rt.find(&bubble_key).expect("missing latest bubble");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("reply")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.reply_to.is_some());
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
 }

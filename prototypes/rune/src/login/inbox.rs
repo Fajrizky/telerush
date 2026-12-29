@@ -841,6 +841,124 @@ impl Login {
         });
     }
 
+    fn open_message_context_menu(
+        &mut self,
+        chat: i64,
+        msg_id: i64,
+        anchor: rune::PointerPress,
+        tx: &mut Tx,
+    ) {
+        let Some(i) = self.inbox() else {
+            return;
+        };
+        let Some(c) = i.active(chat) else {
+            return;
+        };
+        let Some(m) = i.snapshot.messages.iter().find(|m| m.id == msg_id) else {
+            return;
+        };
+        let closed_topic = i.snapshot.active_topic.is_some_and(|tid| {
+            i.snapshot
+                .topics
+                .iter()
+                .any(|t| t.thread_id == tid && t.closed)
+        });
+        let can_send = c.can_send && !closed_topic;
+        let can_edit_delete =
+            m.outgoing && !m.pending && !m.failed && !m.text.is_empty() && can_send;
+        let copy_text = m.text.to_string();
+        let snippet: String = m.text.replace('\n', " ").chars().take(80).collect();
+        let reply_info = ReplyInfo {
+            message_id: msg_id,
+            sender: if m.outgoing {
+                "You".into()
+            } else {
+                plain_name(&m.sender).into()
+            },
+            snippet: if snippet.is_empty() {
+                "Attachment".into()
+            } else {
+                snippet.into()
+            },
+        };
+        let att_status = m
+            .attachment
+            .as_ref()
+            .map(|a| (a.status, a.size <= 20 * MIB));
+        let mut menu = PopupMenu::new();
+        if can_send {
+            menu = menu.item(PopupItem::new("reply", "Reply"));
+        }
+        if !copy_text.is_empty() {
+            menu = menu.item(PopupItem::new("copy", "Copy text"));
+        }
+        if let Some((status, downloadable)) = att_status {
+            match status {
+                Transfer::Saved => {
+                    menu = menu.item(PopupItem::new("view", "View attachment"));
+                }
+                Transfer::Available if downloadable => {
+                    menu = menu.item(PopupItem::new("download", "Download attachment"));
+                }
+                _ => {}
+            }
+        }
+        if can_edit_delete {
+            menu = menu
+                .separator()
+                .item(PopupItem::new("edit", "Edit"))
+                .item(PopupItem::new("delete", "Delete"));
+        }
+        if menu.entries.is_empty() {
+            return;
+        }
+        tx.popup_menu(menu, anchor, move |s: &mut Login, picked, tx| {
+            let Some(action) = picked else {
+                return;
+            };
+            match action {
+                "reply" => {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.replying_to = Some((chat, reply_info.clone()));
+                        i.editing_message = None;
+                        i.selected_message = None;
+                        tx.focus(field_key(chat), true);
+                    }
+                }
+                "copy" => {
+                    tx.copy(copy_text.clone());
+                    if let Step::Ready(i) = &mut s.step {
+                        i.copied_msg = Some((chat, msg_id));
+                    }
+                }
+                "edit" => {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.editing_message = Some((chat, msg_id));
+                        i.replying_to = None;
+                        i.deleting_message = None;
+                        i.draft.text = copy_text.clone();
+                        tx.focus(field_key(chat), true);
+                    }
+                }
+                "delete" => {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.deleting_message = Some((chat, msg_id));
+                    }
+                }
+                "view" => s.open_viewer(chat, msg_id, tx),
+                "download" => {
+                    if s.inbox().and_then(|i| i.active(chat)).is_some() {
+                        s.request(Request::Download {
+                            chat,
+                            message: msg_id,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
     fn close_topic(&mut self, chat: i64, tx: &mut Tx) {
         let Step::Ready(i) = &mut self.step else {
             return;
@@ -3395,6 +3513,33 @@ mod tests {
         ));
         assert!(rt.state.inbox().unwrap().replying_to.is_none());
     }
+
+    #[test]
+    fn bubble_right_click_context_menu() {
+        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        frame(&mut rt);
+
+        let (x, y) = rt.find("bubble-1-11").expect("missing bubble-1-11");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("reply")).unwrap();
+        frame(&mut rt);
+        assert!(rt.find("replying-banner").is_some());
+        assert_eq!(
+            rt.state
+                .inbox()
+                .unwrap()
+                .replying_to
+                .as_ref()
+                .map(|(_, r)| r.message_id),
+            Some(11)
+        );
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
 }
 
 impl Inbox {
@@ -5029,6 +5174,9 @@ impl Style {
                         Some(id)
                     };
                 }
+            })
+            .on_secondary_press(move |s: &mut Login, p, tx: &mut Tx| {
+                s.open_message_context_menu(chat, id, p, tx);
             });
         if is_selected {
             item = item.on_escape(|s: &mut Login, _| {
