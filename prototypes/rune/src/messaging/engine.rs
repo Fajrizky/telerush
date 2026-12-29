@@ -1,4 +1,6 @@
-use super::{Chat, ChatKind, ForumTopic, Message, Request, Snapshot, media, notifications::Alerts};
+use super::{
+    Chat, ChatKind, ForumTopic, Message, ReplyInfo, Request, Snapshot, media, notifications::Alerts,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -131,12 +133,17 @@ struct Entry {
     row: Message,
     user: i64,
     sender_chat: i64,
+    reply_to_id: i64,
     savable: bool,
 }
 
 impl Entry {
     fn new(v: &Value) -> Self {
         let state = kind(&v["sending_state"]);
+        let reply_to_id = match number(&v["reply_to"]["message_id"]) {
+            0 => number(&v["reply_to_message_id"]),
+            id => id,
+        };
         let savable = v["can_be_saved"] == true
             && v["self_destruct_type"].is_null()
             && v["ephemeral_content"].is_null()
@@ -157,6 +164,7 @@ impl Entry {
             },
             user: number(&v["sender_id"]["user_id"]),
             sender_chat: number(&v["sender_id"]["chat_id"]),
+            reply_to_id,
             savable,
         }
     }
@@ -333,6 +341,10 @@ impl Engine {
     }
 
     fn send(&mut self, chat: i64, content: Value) {
+        self.send_with_reply(chat, content, None);
+    }
+
+    fn send_with_reply(&mut self, chat: i64, content: Value, reply_to: Option<i64>) {
         if let Some(tid) = self.active_topic
             && self.topics.get(&tid).is_some_and(|t| t.closed)
         {
@@ -347,6 +359,14 @@ impl Engine {
         });
         if let Some(tid) = self.active_topic {
             req["message_thread_id"] = Value::from(tid);
+        }
+        if let Some(reply_id) = reply_to
+            && reply_id > 0
+        {
+            req["reply_to"] = json!({
+                "@type":"inputMessageReplyToMessage",
+                "message_id":reply_id
+            });
         }
         self.queue("send", req);
     }
@@ -492,6 +512,26 @@ impl Engine {
                         "@type":"inputMessageText","text":{"@type":"formattedText","text":text,"entities":[]},
                         "clear_draft":false
                     }));
+                }
+            }
+            Request::Reply {
+                chat,
+                reply_to,
+                text,
+            } => {
+                if !self.target(chat).is_some_and(|c| c.row.can_send) {
+                    self.warn("Cannot send a message to this chat.");
+                } else if text.trim().is_empty() || text.chars().count() > 4096 {
+                    self.warn("Enter a message of up to 4096 characters.");
+                } else {
+                    self.send_with_reply(
+                        chat,
+                        json!({
+                            "@type":"inputMessageText","text":{"@type":"formattedText","text":text,"entities":[]},
+                            "clear_draft":false
+                        }),
+                        Some(reply_to),
+                    );
                 }
             }
             Request::Edit {
@@ -1162,6 +1202,28 @@ impl Engine {
             .active
             .and_then(|id| self.chats.get(&id))
             .map_or(0, |c| c.last_read_outbox_id);
+        let resolve_sender = |entry: &Entry| -> Arc<str> {
+            if entry.row.outgoing {
+                "You".into()
+            } else {
+                self.users
+                    .get(&entry.user)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| {
+                        self.chats
+                            .get(&entry.sender_chat)
+                            .map(|c| c.row.title.clone())
+                    })
+                    .or_else(|| {
+                        self.chats
+                            .get(&self.active?)
+                            .filter(|c| matches!(c.row.kind, ChatKind::Private | ChatKind::Channel))
+                            .map(|c| c.row.title.clone())
+                    })
+                    .unwrap_or_else(|| "Unknown sender".into())
+            }
+        };
         let messages = self
             .messages
             .values()
@@ -1169,28 +1231,35 @@ impl Engine {
                 let mut m = entry.row.clone();
                 m.read =
                     m.outgoing && !m.pending && !m.failed && m.id > 0 && m.id <= active_read_outbox;
-                m.sender = if m.outgoing {
-                    "You".into()
-                } else {
-                    self.users
-                        .get(&entry.user)
-                        .filter(|s| !s.is_empty())
-                        .cloned()
-                        .or_else(|| {
-                            self.chats
-                                .get(&entry.sender_chat)
-                                .map(|c| c.row.title.clone())
-                        })
-                        .or_else(|| {
-                            self.chats
-                                .get(&self.active?)
-                                .filter(|c| {
-                                    matches!(c.row.kind, ChatKind::Private | ChatKind::Channel)
-                                })
-                                .map(|c| c.row.title.clone())
-                        })
-                        .unwrap_or_else(|| "Unknown sender".into())
-                };
+                m.sender = resolve_sender(entry);
+                if entry.reply_to_id > 0 {
+                    m.reply_to = Some(
+                        if let Some(target) = self.messages.get(&entry.reply_to_id) {
+                            let snippet: String = target
+                                .row
+                                .text
+                                .replace('\n', " ")
+                                .chars()
+                                .take(80)
+                                .collect();
+                            ReplyInfo {
+                                message_id: entry.reply_to_id,
+                                sender: resolve_sender(target),
+                                snippet: if snippet.is_empty() {
+                                    "Attachment".into()
+                                } else {
+                                    snippet.into()
+                                },
+                            }
+                        } else {
+                            ReplyInfo {
+                                message_id: entry.reply_to_id,
+                                sender: "Message".into(),
+                                snippet: "Quoted message".into(),
+                            }
+                        },
+                    );
+                }
                 m
             })
             .collect();

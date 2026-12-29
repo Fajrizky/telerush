@@ -36,6 +36,11 @@ pub enum Request {
         chat: i64,
         text: String,
     },
+    Reply {
+        chat: i64,
+        reply_to: i64,
+        text: String,
+    },
     Edit {
         chat: i64,
         message: i64,
@@ -134,11 +139,19 @@ pub struct Chat {
     pub typing: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReplyInfo {
+    pub message_id: i64,
+    pub sender: Arc<str>,
+    pub snippet: Arc<str>,
+}
+
 #[derive(Default, Clone)]
 pub struct Message {
     pub id: i64,
     pub sender: Arc<str>,
     pub text: Arc<str>,
+    pub reply_to: Option<ReplyInfo>,
     pub date: i64,
     pub edited: bool,
     pub read: bool,

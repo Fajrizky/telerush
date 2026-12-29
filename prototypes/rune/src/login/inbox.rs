@@ -17,8 +17,8 @@ use std::{
 use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
-    Attachment, Chat, ChatKind, ForumTopic, Message, Preview, Request, Snapshot, Transfer,
-    is_safe_download_path, read_text_preview,
+    Attachment, Chat, ChatKind, ForumTopic, Message, Preview, ReplyInfo, Request, Snapshot,
+    Transfer, is_safe_download_path, read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,6 +99,7 @@ pub(super) struct Inbox {
     copied_msg: Option<(i64, i64)>,
     editing_message: Option<(i64, i64)>,
     deleting_message: Option<(i64, i64)>,
+    replying_to: Option<(i64, ReplyInfo)>,
     confirm_url: Option<String>,
     info_open: bool,
     viewer_copied: bool,
@@ -518,6 +519,7 @@ fn messages_version(messages: &[Message]) -> u64 {
         m.date.hash(&mut h);
         m.edited.hash(&mut h);
         m.read.hash(&mut h);
+        m.reply_to.hash(&mut h);
         match &m.attachment {
             None => 0u8.hash(&mut h),
             Some(a) => {
@@ -636,6 +638,7 @@ impl Login {
         i.copied_msg = None;
         i.editing_message = None;
         i.deleting_message = None;
+        i.replying_to = None;
         i.confirm_url = None;
         i.info_open = false;
         i.choosing = None;
@@ -695,6 +698,7 @@ impl Login {
         i.selected_message = None;
         i.editing_message = None;
         i.deleting_message = None;
+        i.replying_to = None;
         i.find_open = false;
         i.find = TextEdit::default();
         i.find_active = 0;
@@ -852,6 +856,7 @@ impl Login {
         i.selected_message = None;
         i.editing_message = None;
         i.deleting_message = None;
+        i.replying_to = None;
         i.find_open = false;
         i.find = TextEdit::default();
         i.find_active = 0;
@@ -903,6 +908,14 @@ impl Login {
             self.request(Request::Edit {
                 chat,
                 message,
+                text,
+            });
+        } else if let Some((reply_chat, info)) = i.replying_to.take()
+            && reply_chat == chat
+        {
+            self.request(Request::Reply {
+                chat,
+                reply_to: info.message_id,
                 text,
             });
         } else {
@@ -2998,6 +3011,7 @@ mod tests {
                         sender: "Test participant".into(),
                         outgoing: false,
                         text: "Agent butuh public key dari hub. Konfigurasi di /etc/beszel-agent.conf (EnvironmentFile). Isi file tersebut perlu KEY atau KEY_FILE + HUB_URL (jika hub remote).".into(),
+                        reply_to: None,
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3015,6 +3029,7 @@ mod tests {
                             .chain("very-long-segment-".repeat(8).chars())
                             .collect::<String>()
                             .into(),
+                        reply_to: None,
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3027,6 +3042,7 @@ mod tests {
                         sender: "You".into(),
                         outgoing: true,
                         text: "Hi".into(),
+                        reply_to: None,
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3337,6 +3353,47 @@ mod tests {
         frame(&mut rt);
         assert!(rt.state.inbox().unwrap().info_open);
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
+
+    #[test]
+    fn live_inbox_reply_quote_and_cancel_flow() {
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        frame(&mut rt);
+
+        rt.click("bubble-1-11");
+        frame(&mut rt);
+        rt.click("reply-1-11");
+        frame(&mut rt);
+        assert!(rt.find("replying-banner").is_some());
+        rt.click("cancel-reply");
+        frame(&mut rt);
+        assert!(rt.find("replying-banner").is_none());
+
+        rt.click("bubble-1-11");
+        frame(&mut rt);
+        rt.click("reply-1-11");
+        frame(&mut rt);
+        rt.update(|s, tx| {
+            if let Step::Ready(i) = &mut s.step {
+                i.draft.text = "Replying here".into();
+            }
+            s.submit_message(1, tx);
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Reply {
+                chat: 1,
+                reply_to: 11,
+                ref text
+            })) if text == "Replying here"
+        ));
+        assert!(rt.state.inbox().unwrap().replying_to.is_none());
     }
 }
 
@@ -5006,6 +5063,34 @@ impl Style {
                 .shrink(),
             );
         }
+        if let Some(reply) = &m.reply_to {
+            let jump_key = message_key(chat, reply.message_id);
+            let quote_label = format!("{}: {}", reply.sender, reply.snippet);
+            item = item.child(
+                row()
+                    .key("quoted-reply")
+                    .role("button")
+                    .label(format!("Jump to quoted message from {}", reply.sender))
+                    .gap(8.0)
+                    .center_y()
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(move |_: &mut Login, tx: &mut Tx| {
+                        tx.scroll_into_view(jump_key.clone());
+                    })
+                    .child(
+                        col()
+                            .w(2.0)
+                            .h(16.0 * self.scale)
+                            .fill(Color::srgb(self.teal)),
+                    )
+                    .child(
+                        self.copy(quote_label, 13.0, 400.0, self.muted)
+                            .shrink()
+                            .wrap_anywhere(),
+                    ),
+            );
+        }
         if !m.text.is_empty() {
             let mut body_col = col().key("body").gap(4.0).shrink();
             for block in parse_rich_blocks(&m.text) {
@@ -5219,6 +5304,38 @@ impl Style {
             .child(item);
         if is_selected {
             let mut ctx_actions = row().key("message-actions").gap(6.0).flex_wrap().center_y();
+            if can_send {
+                let snippet: String = m.text.replace('\n', " ").chars().take(80).collect();
+                let reply_info = ReplyInfo {
+                    message_id: id,
+                    sender: if m.outgoing {
+                        "You".into()
+                    } else {
+                        plain_name(&m.sender).into()
+                    },
+                    snippet: if snippet.is_empty() {
+                        "Attachment".into()
+                    } else {
+                        snippet.into()
+                    },
+                };
+                ctx_actions = ctx_actions.child(self.icon_button(
+                    format!("reply-{chat}-{id}"),
+                    "Reply to message",
+                    IconKind::Reply,
+                    false,
+                    false,
+                    true,
+                    move |s, tx| {
+                        if let Step::Ready(i) = &mut s.step {
+                            i.replying_to = Some((chat, reply_info.clone()));
+                            i.editing_message = None;
+                            i.selected_message = None;
+                            tx.focus(field_key(chat), true);
+                        }
+                    },
+                ));
+            }
             if !m.text.is_empty() {
                 let copy_text = m.text.to_string();
                 ctx_actions = ctx_actions.child(self.icon_button(
@@ -5403,6 +5520,49 @@ impl Style {
                         false,
                         true,
                         Login::cancel_edit,
+                    )),
+            );
+        }
+        if let Some((reply_chat, ref info)) = i.replying_to
+            && reply_chat == id
+        {
+            composer = composer.child(
+                row()
+                    .key("replying-banner")
+                    .w_full()
+                    .px(16.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .w(2.0)
+                            .h(18.0 * self.scale)
+                            .fill(Color::srgb(self.teal)),
+                    )
+                    .child(
+                        self.copy(
+                            format!("Replying to {}: {}", info.sender, info.snippet),
+                            13.0,
+                            500.0,
+                            self.teal,
+                        )
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                    )
+                    .child(self.icon_button(
+                        "cancel-reply",
+                        "Cancel reply",
+                        IconKind::Close,
+                        false,
+                        false,
+                        true,
+                        |s, _| {
+                            if let Step::Ready(i) = &mut s.step {
+                                i.replying_to = None;
+                            }
+                        },
                     )),
             );
         }

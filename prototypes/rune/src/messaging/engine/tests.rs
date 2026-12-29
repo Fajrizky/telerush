@@ -530,3 +530,35 @@ fn pin_mute_and_unread_requests_sync_to_tdlib() {
     e.published = None;
     assert!(!e.snapshot().unwrap().chats[0].marked_unread);
 }
+
+#[test]
+fn reply_to_message_resolves_quote_and_sends_reply_to_field() {
+    let (mut e, hist) = opened();
+    page(
+        &mut e,
+        &hist,
+        vec![
+            json!({"@type":"message","chat_id":1,"id":10,"is_outgoing":false,
+                "sender_id":{"@type":"messageSenderUser","user_id":10},
+                "content":{"@type":"messageText","text":{"text":"Original question"}}}),
+            json!({"@type":"message","chat_id":1,"id":11,"is_outgoing":true,
+                "reply_to":{"@type":"messageReplyToMessage","message_id":10},
+                "sender_id":{"@type":"messageSenderUser","user_id":1},
+                "content":{"@type":"messageText","text":{"text":"Answer here"}}}),
+        ],
+    );
+    e.published = None;
+    let s = e.snapshot().unwrap();
+    let reply = s.messages[1].reply_to.as_ref().expect("missing reply_to");
+    assert_eq!(reply.message_id, 10);
+    assert_eq!(reply.snippet.as_ref(), "Original question");
+
+    e.request(Request::Reply {
+        chat: 1,
+        reply_to: 10,
+        text: "Follow-up".into(),
+    });
+    let req = take(&mut e, "sendMessage");
+    assert_eq!(req["reply_to"]["@type"], "inputMessageReplyToMessage");
+    assert_eq!(req["reply_to"]["message_id"], 10);
+}
