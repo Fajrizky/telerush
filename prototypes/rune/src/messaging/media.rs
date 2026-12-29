@@ -3,13 +3,19 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, copy};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 const LIMIT: u64 = 20 * 1024 * 1024;
 const PREVIEW_LIMIT: u64 = 16 * 1024;
+#[cfg(target_os = "macos")]
 const CACHE: &str = "Library/Application Support/TeleRush/files";
+#[cfg(target_os = "linux")]
+const CACHE: &str = ".local/share/TeleRush/files";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const CACHE: &str = "AppData/Local/TeleRush/files";
 const FAILED: &str = "Could not save this attachment to Downloads.";
 const INVALID: &str = "Choose a regular, nonempty file up to 20 MiB.";
 const IMAGE: &str = "Choose a JPEG or PNG up to 10 MiB, or send it as a document.";
@@ -117,20 +123,30 @@ pub(super) fn attachment(content: &Value) -> Option<Attachment> {
 }
 
 // Darwin <sys/fcntl.h>: reject links in *every* path component at open time.
+#[cfg(target_os = "macos")]
 const O_NOFOLLOW_ANY: i32 = 0x20000000;
+#[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x00000004;
+#[cfg(all(unix, not(target_os = "macos")))]
+const O_NOFOLLOW_ANY: i32 = 0x20000;
+#[cfg(all(unix, not(target_os = "macos")))]
+const O_NONBLOCK: i32 = 0x00000800;
 
 fn regular(path: &Path) -> Option<(File, u64)> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return None;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK);
+    let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.nlink() == 1 && (1..=LIMIT).contains(&meta.len()))
+    #[cfg(unix)]
+    let single_link = meta.nlink() == 1;
+    #[cfg(not(unix))]
+    let single_link = true;
+    (meta.is_file() && single_link && (1..=LIMIT).contains(&meta.len()))
         .then_some((file, meta.len()))
 }
 
@@ -176,13 +192,11 @@ fn export(home: &Path, file: &Value) -> Option<PathBuf> {
     let dest = home
         .join("Downloads")
         .join(format!("TeleRush-{nonce:016x}.download"));
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW_ANY)
-        .open(&dest)
-        .ok()?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(O_NOFOLLOW_ANY);
+    let mut output = opts.open(&dest).ok()?;
     if copy(&mut source.take(len), &mut output).ok() != Some(len) {
         let _ = std::fs::remove_file(dest);
         return None;
@@ -400,7 +414,7 @@ pub fn load_image_preview(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

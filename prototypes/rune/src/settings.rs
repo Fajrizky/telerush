@@ -1,12 +1,20 @@
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-// Darwin <sys/fcntl.h>: reject symlinks in any path component at open time.
+#[cfg(target_os = "macos")]
 const O_NOFOLLOW_ANY: i32 = 0x20000000;
+#[cfg(all(unix, not(target_os = "macos")))]
+const O_NOFOLLOW_ANY: i32 = 0x20000;
+#[cfg(target_os = "macos")]
 const SETTINGS_REL: &str = "Library/Application Support/TeleRush/settings.json";
+#[cfg(target_os = "linux")]
+const SETTINGS_REL: &str = ".config/telerush/settings.json";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const SETTINGS_REL: &str = "AppData/Roaming/TeleRush/settings.json";
 const MAX_SETTINGS_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -265,11 +273,11 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW_ANY)
-            .open(path)
-        else {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(O_NOFOLLOW_ANY);
+        let Ok(file) = opts.open(path) else {
             return Self::default();
         };
         let Ok(meta) = file.metadata() else {
@@ -318,20 +326,19 @@ impl AppConfig {
         });
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(O_NOFOLLOW_ANY)
-            .open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(O_NOFOLLOW_ANY);
+        let mut file = opts.open(path)?;
+        #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&bytes)?;
         file.sync_all()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

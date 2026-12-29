@@ -1,7 +1,12 @@
 //! Fixed TDLib locations shared by the offline probe and Rune authentication.
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
 const LIBRARY: &str = "libtdjson.1.8.72.dylib";
+#[cfg(target_os = "linux")]
+const LIBRARY: &str = "libtdjson.so";
+#[cfg(target_os = "windows")]
+const LIBRARY: &str = "tdjson.dll";
 
 /// Packaging sets TELERUSH_TDLIB_DEV_ROOT to the empty string at compile time
 /// to omit the source-tree fallback. This is never a runtime environment lookup.
@@ -32,38 +37,53 @@ fn resolve(
     if !is_canonical(executable) {
         return None;
     }
-    // Any bundle-shaped path is fail-closed, including wrong binary names or
-    // misplaced executables. Never rescue a malformed bundle with a local cache.
-    let bundle_shaped = executable
-        .file_name()
-        .is_some_and(|name| name == "TeleRush")
-        || executable.ancestors().any(|path| {
-            path.extension().is_some_and(|ext| ext == "app")
-                || path
-                    .file_name()
-                    .is_some_and(|name| name == "Contents" || name == "MacOS")
-        });
-    let library = if bundle_shaped {
-        let macos = executable.parent()?;
-        let contents = macos.parent()?;
-        let bundle = contents.parent()?;
-        if executable.file_name()? != "TeleRush"
-            || macos.file_name()? != "MacOS"
-            || contents.file_name()? != "Contents"
-            || bundle.extension()? != "app"
+    #[cfg(target_os = "macos")]
+    {
+        // Any bundle-shaped path is fail-closed, including wrong binary names or
+        // misplaced executables. Never rescue a malformed bundle with a local cache.
+        let bundle_shaped = executable
+            .file_name()
+            .is_some_and(|name| name == "TeleRush")
+            || executable.ancestors().any(|path| {
+                path.extension().is_some_and(|ext| ext == "app")
+                    || path
+                        .file_name()
+                        .is_some_and(|name| name == "Contents" || name == "MacOS")
+            });
+        let library = if bundle_shaped {
+            let macos = executable.parent()?;
+            let contents = macos.parent()?;
+            let bundle = contents.parent()?;
+            if executable.file_name()? != "TeleRush"
+                || macos.file_name()? != "MacOS"
+                || contents.file_name()? != "Contents"
+                || bundle.extension()? != "app"
+            {
+                return None;
+            }
+            contents.join("Frameworks").join(LIBRARY)
+        } else {
+            development_root?
+                .join("native/tdlib/.cache/build-1.8.72")
+                .join(LIBRARY)
+        };
+        is_canonical(&library).then_some(library)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(sibling) = executable.parent().map(|dir| dir.join(LIBRARY))
+            && is_canonical(&sibling)
         {
-            return None;
+            return Some(sibling);
         }
-        contents.join("Frameworks").join(LIBRARY)
-    } else {
-        development_root?
+        let dev = development_root?
             .join("native/tdlib/.cache/build-1.8.72")
-            .join(LIBRARY)
-    };
-    is_canonical(&library).then_some(library)
+            .join(LIBRARY);
+        is_canonical(&dev).then_some(dev)
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

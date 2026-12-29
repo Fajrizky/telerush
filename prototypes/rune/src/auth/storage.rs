@@ -1,20 +1,47 @@
 use super::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(target_os = "macos")]
 use security_framework::passwords::{get_generic_password, set_generic_password};
 use serde_json::{Value, json};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-// Darwin <sys/fcntl.h>: reject symlinks in any path component at open time.
+// Reject symlinks in path components at open time where the OS supports it.
+#[cfg(target_os = "macos")]
 const O_NOFOLLOW_ANY: i32 = 0x20000000;
+#[cfg(all(unix, not(target_os = "macos")))]
+const O_NOFOLLOW_ANY: i32 = 0x20000;
 const DATABASE_KEY_FILE: &str = "database.key";
+#[cfg(target_os = "macos")]
 const SERVICE: &str = "io.github.fajrizky.telerush";
 const API: &str = "api-credentials";
 const KEYCHAIN: &str = "Allow Keychain access and try again.";
-const STORAGE: &str = "Check the private TeleRush folder in Application Support.";
+const STORAGE: &str = "Check the private TeleRush session folder.";
 const KEY: &str = "The session database key is missing or invalid.";
+
+fn session_root(home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library/Application Support/TeleRush")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        home.join(".local/share/TeleRush")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("TeleRush"))
+            .unwrap_or_else(|| home.join("AppData/Local/TeleRush"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        home.join(".telerush")
+    }
+}
 
 pub(super) enum SetupError {
     Cancelled,
@@ -42,6 +69,7 @@ fn checked<T>(cancelled: &impl Fn() -> bool, op: impl FnOnce() -> Result<T>) -> 
     Ok(result?)
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn read(account: &str) -> Result<Option<Vec<u8>>> {
     match get_generic_password(SERVICE, account) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -50,22 +78,37 @@ pub(super) fn read(account: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(super) fn read(_account: &str) -> Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn write(account: &str, bytes: &[u8]) -> Result<()> {
     set_generic_password(SERVICE, account, bytes).map_err(|_| KEYCHAIN)
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(super) fn write(_account: &str, _bytes: &[u8]) -> Result<()> {
+    Ok(())
+}
+
 fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW_ANY)
-        .open(path)
-    {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_ANY);
+    let mut file = match opts.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(KEY),
     };
     let meta = file.metadata().map_err(|_| KEY)?;
-    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 || meta.len() != 32 {
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(KEY);
+    }
+    if !meta.is_file() || meta.len() != 32 {
         return Err(KEY);
     }
     let mut key = Vec::with_capacity(32);
@@ -77,13 +120,11 @@ fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 fn write_local_key(path: &Path, key: &[u8; 32]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW_ANY)
-        .open(path)
-        .map_err(|_| KEY)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(O_NOFOLLOW_ANY);
+    let mut file = opts.open(path).map_err(|_| KEY)?;
     file.write_all(key).map_err(|_| KEY)?;
     file.sync_all().map_err(|_| KEY)
 }
@@ -93,16 +134,22 @@ pub(super) fn delete_local_key(_account: &str) -> Result<()> {
 }
 
 fn remove_session_data(root: &Path, home: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let expected = home.join("Library/Application Support/TeleRush");
+    let expected = session_root(home);
     let metadata = match std::fs::symlink_metadata(root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
         Ok(meta) => meta,
     };
-    let home_meta = std::fs::symlink_metadata(home)?;
-    if !metadata.is_dir() || metadata.uid() != home_meta.uid() {
+    if !metadata.is_dir() {
         return Err(std::io::Error::other("unsafe root"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let home_meta = std::fs::symlink_metadata(home)?;
+        if metadata.uid() != home_meta.uid() {
+            return Err(std::io::Error::other("unsafe root"));
+        }
     }
     if root.canonicalize()? != expected.canonicalize()? {
         return Err(std::io::Error::other("unexpected root"));
@@ -122,7 +169,7 @@ fn remove_session_data(root: &Path, home: &Path) -> std::io::Result<()> {
 
 pub(super) fn cleanup_session(delete: impl Fn(&str) -> Result<()>) -> std::result::Result<(), ()> {
     let home = std::env::home_dir().filter(|p| p.is_absolute()).ok_or(())?;
-    let root = home.join("Library/Application Support/TeleRush");
+    let root = session_root(&home);
     remove_session_data(&root, &home).map_err(|_| ())?;
     delete("database-key").map_err(|_| ())
 }
@@ -219,12 +266,20 @@ fn parse(id: &str, hash: &str) -> Result<(i32, String)> {
 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    match DirBuilder::new().mode(0o700).create(path) {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    match builder.create(path) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(STORAGE),
         _ => {}
     }
     let metadata = path.symlink_metadata().map_err(|_| STORAGE)?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+    if !metadata.is_dir() {
+        return Err(STORAGE);
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o077 != 0 {
         return Err(STORAGE);
     }
     Ok(())
@@ -247,10 +302,10 @@ pub(super) fn parameters(
     cancelled: &impl Fn() -> bool,
     (id, hash): (i32, String),
 ) -> Setup<(Value, File)> {
-    let root = std::env::home_dir()
+    let home = std::env::home_dir()
         .filter(|p| p.is_absolute())
-        .ok_or(STORAGE)?
-        .join("Library/Application Support/TeleRush");
+        .ok_or(STORAGE)?;
+    let root = session_root(&home);
     private_dir(&root)?;
     let lock = File::open(&root).map_err(|_| STORAGE)?;
     lock.try_lock()
@@ -276,7 +331,7 @@ pub(super) fn parameters(
         "use_test_dc":false, "use_file_database":false, "use_chat_info_database":false,
         "use_message_database":false, "use_secret_chats":false,
         "api_id":id, "api_hash":hash, "system_language_code":"en",
-        "device_model":"TeleRush", "system_version":"macOS",
+        "device_model":"TeleRush", "system_version":std::env::consts::OS,
         "application_version":env!("CARGO_PKG_VERSION")
     });
     Ok((params, lock))

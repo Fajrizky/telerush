@@ -1,6 +1,5 @@
 #![deny(unsafe_code)]
 
-#[cfg(target_os = "macos")]
 mod login;
 
 #[path = "../../../native/tdlib/probe.rs"]
@@ -15,6 +14,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -32,7 +32,10 @@ use telerush_rune::settings::{
 };
 
 // Darwin <sys/fcntl.h>: reject symlinks in any path component at open time.
+#[cfg(target_os = "macos")]
 const O_NOFOLLOW_ANY: i32 = 0x20000000;
+#[cfg(all(unix, not(target_os = "macos")))]
+const O_NOFOLLOW_ANY: i32 = 0x20000;
 const MAX_DROP_BYTES: u64 = 20 * 1024 * 1024;
 const INFO_DRAWER_BREAKPOINT: f32 = 960.0;
 
@@ -331,9 +334,11 @@ fn read_dropped_file(path: &std::path::Path) -> Result<DemoAttachment, &'static 
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DROP_BYTES {
         return Err("Choose a nonempty regular file up to 20 MiB.");
     }
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW_ANY)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW_ANY);
+    let mut file = opts
         .open(path)
         .map_err(|_| "Couldn't open dropped file safely.")?;
     let mut buf = vec![0u8; MAX_PREVIEW_BYTES.min(meta.len() as usize)];
@@ -1243,8 +1248,15 @@ impl State {
         };
         #[cfg(not(test))]
         if url.starts_with("https://") || url.starts_with("http://") {
+            #[cfg(target_os = "macos")]
             let _ = std::process::Command::new("/usr/bin/open")
                 .arg(&url)
+                .spawn();
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url])
                 .spawn();
         }
         let _ = url;
@@ -4872,13 +4884,7 @@ fn login_mode(args: impl Iterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result
 fn main() {
     match login_mode(std::env::args_os().skip(1)) {
         Ok(false) => {}
-        #[cfg(target_os = "macos")]
         Ok(true) => return login::run(),
-        #[cfg(not(target_os = "macos"))]
-        Ok(true) => {
-            eprintln!("TeleRush login requires macOS.");
-            std::process::exit(2);
-        }
         Err(()) => {
             eprintln!("Use --login without any other arguments.");
             std::process::exit(2);

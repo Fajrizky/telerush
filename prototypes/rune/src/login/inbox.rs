@@ -247,11 +247,34 @@ fn reveal_in_finder(path: &std::path::Path) -> bool {
     if !is_safe_download_path(path) {
         return false;
     }
-    std::process::Command::new("/usr/bin/open")
-        .args(["-R"])
-        .arg(path)
-        .spawn()
-        .is_ok()
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .args(["-R"])
+            .arg(path)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn message_meta_text(m: &Message) -> String {
@@ -405,13 +428,36 @@ fn open_external_url(url: &str) -> bool {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return false;
     }
-    std::process::Command::new("/usr/bin/open")
-        .arg(url)
-        .spawn()
-        .is_ok()
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = url;
+        false
+    }
 }
 
 fn choose() -> Result<Option<FileChoice>, &'static str> {
+    #[cfg(target_os = "macos")]
     let output = std::process::Command::new("/usr/bin/osascript")
         .args([
             "-e",
@@ -423,11 +469,35 @@ end try"#,
         ])
         .output()
         .map_err(|_| "Couldn’t open the file picker.")?;
+    #[cfg(target_os = "linux")]
+    let output = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Attach a file to TeleRush (20 MiB maximum)",
+        ])
+        .output()
+        .map_err(|_| "Couldn’t open the file picker (install zenity).")?;
+    #[cfg(target_os = "windows")]
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Title = 'Attach a file to TeleRush (20 MiB maximum)'; if ($f.ShowDialog() -eq 'OK') { $f.FileName }",
+        ])
+        .output()
+        .map_err(|_| "Couldn’t open the file picker.")?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    return Err("File picker is not available on this platform.");
+    #[cfg(target_os = "linux")]
+    if !output.status.success() {
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "linux"))]
     if !output.status.success() {
         return Err("Couldn’t choose a file. Try again.");
     }
     let name = std::str::from_utf8(&output.stdout).map_err(|_| "Unsupported filename.")?;
-    let name = name.strip_suffix('\n').unwrap_or(name);
+    let name = name.trim_end_matches(['\r', '\n']);
     if name.is_empty() {
         return Ok(None);
     }

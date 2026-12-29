@@ -1,4 +1,4 @@
-name: Release macOS Installer
+name: Release Desktop Installers
 
 on:
   push:
@@ -9,15 +9,18 @@ on:
 permissions:
   contents: write
 
+env:
+  TDLIB_VERSION: "1.8.72"
+  TDLIB_SHA256: "a985e5dff9303878abcac9262beedcdc3061e5c03bcdcc452f5545b97ab29eab"
+  MACOS_MIN_OS: "15.0"
+
 jobs:
   release-macos:
     # Builds and packages an ad-hoc signed Apple Silicon macOS installer (.dmg and .zip).
     # Never runs `--login` or connects to Telegram.
     runs-on: macos-15
-    env:
-      TDLIB_VERSION: "1.8.72"
-      TDLIB_SHA256: "a985e5dff9303878abcac9262beedcdc3061e5c03bcdcc452f5545b97ab29eab"
-      MIN_OS: "15.0"
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -60,11 +63,11 @@ jobs:
           mv "$stage/td-${TDLIB_VERSION}" "$src"
           rmdir "$stage"
           flags="-ffile-prefix-map=${HOME}=/home/build -fdebug-prefix-map=${HOME}=/home/build -ffile-prefix-map=${PWD}=/telerush -fdebug-prefix-map=${PWD}=/telerush -ffile-prefix-map=${build}=/build -fdebug-prefix-map=${build}=/build"
-          MACOSX_DEPLOYMENT_TARGET="${MIN_OS}" /opt/homebrew/opt/cmake/bin/cmake \
+          MACOSX_DEPLOYMENT_TARGET="${MACOS_MIN_OS}" /opt/homebrew/opt/cmake/bin/cmake \
             -S "$src" -B "$build" -G "Unix Makefiles" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_OS}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_MIN_OS}" \
             -DCMAKE_C_FLAGS="$flags" \
             -DCMAKE_CXX_FLAGS="$flags" \
             -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3 \
@@ -91,13 +94,13 @@ jobs:
             chmod 600 "$creds_file"
             python3 -B release/package.py build \
               --sdk auto \
-              --min-os "${MIN_OS}" \
+              --min-os "${MACOS_MIN_OS}" \
               --api-credentials-file "$creds_file" \
               --output dist/build
           else
             python3 -B release/package.py build \
               --sdk auto \
-              --min-os "${MIN_OS}" \
+              --min-os "${MACOS_MIN_OS}" \
               --output dist/build
           fi
 
@@ -113,7 +116,7 @@ jobs:
             --library-dir /opt/homebrew/opt/openssl@3/lib \
             --licenses dist/licenses \
             --sdk auto \
-            --min-os "${MIN_OS}" \
+            --min-os "${MACOS_MIN_OS}" \
             --tag "${{ steps.meta.outputs.tag }}" \
             --dmg \
             --output dist/package
@@ -122,39 +125,242 @@ jobs:
         run: |
           python3 -B release/package.py qa \
             --app dist/package/TeleRush.app \
-            --min-os "${MIN_OS}"
+            --min-os "${MACOS_MIN_OS}"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/package/TeleRush-${{ steps.meta.outputs.tag }}-arm64.dmg
+            dist/package/TeleRush-${{ steps.meta.outputs.tag }}-arm64.zip
+            dist/package/manifest.json
+
+  release-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v0.1.0-alpha"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake gperf libssl-dev zlib1g-dev pkg-config \
+            libx11-dev libwayland-dev libxkbcommon-dev libfontconfig1-dev \
+            libfreetype6-dev libglib2.0-dev libatk1.0-dev libdbus-1-dev \
+            libvulkan-dev
+
+      - name: Install stable Rust for Linux x86_64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Fetch Rust dependencies for Linux
+        run: cargo fetch --manifest-path prototypes/rune/Cargo.toml
+
+      - name: Build pinned TDLib (v1.8.72)
+        run: |
+          set -euo pipefail
+          cache="$PWD/native/tdlib/.cache"
+          archive="$cache/td-${TDLIB_VERSION}.tar.gz"
+          src="$cache/td-${TDLIB_VERSION}"
+          build="$RUNNER_TEMP/tdlib-build"
+          mkdir -p "$cache"
+          curl -q -fL --proto '=https' -o "$archive.part" \
+            "https://github.com/tdlib/td/archive/refs/tags/v${TDLIB_VERSION}.tar.gz"
+          mv "$archive.part" "$archive"
+          printf '%s  %s\n' "$TDLIB_SHA256" "$archive" | sha256sum -c -
+          stage=$(mktemp -d "$cache/unpack.XXXXXXXX")
+          tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions
+          mv "$stage/td-${TDLIB_VERSION}" "$src"
+          rmdir "$stage"
+          cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$build" --target tdjson -j"$(nproc)"
+          test -f "$build/libtdjson.so"
+
+      - name: Collect license evidence
+        run: |
+          mkdir -p dist
+          python3 -B release/licenses.py --output dist/licenses
+
+      - name: Build TeleRush Rune binary (Linux)
+        env:
+          TELERUSH_TDLIB_DEV_ROOT: ""
+          TELERUSH_API_ID: ${{ secrets.TELERUSH_API_ID }}
+          TELERUSH_API_HASH: ${{ secrets.TELERUSH_API_HASH }}
+        run: |
+          cargo build --release --manifest-path prototypes/rune/Cargo.toml --target x86_64-unknown-linux-gnu
+
+      - name: Package Linux tar.gz archive
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          pkg="dist/TeleRush-${TAG}-linux-x86_64"
+          mkdir -p "$pkg/licenses"
+          cp prototypes/rune/target/x86_64-unknown-linux-gnu/release/telerush-rune "$pkg/telerush-rune"
+          cp "$RUNNER_TEMP/tdlib-build/libtdjson.so" "$pkg/libtdjson.so"
+          cp -r dist/licenses/. "$pkg/licenses/"
+          chmod 755 "$pkg/telerush-rune" "$pkg/libtdjson.so"
+          tar -C dist -czf "dist/TeleRush-${TAG}-linux-x86_64.tar.gz" "TeleRush-${TAG}-linux-x86_64"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/TeleRush-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v0.1.0-alpha"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install gperf
+        run: choco install gperf -y --no-progress
+
+      - name: Install TDLib dependencies via vcpkg
+        shell: pwsh
+        run: |
+          vcpkg install openssl:x64-windows zlib:x64-windows
+
+      - name: Install stable Rust for Windows x86_64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Fetch Rust dependencies for Windows
+        run: cargo fetch --manifest-path prototypes/rune/Cargo.toml
+
+      - name: Build pinned TDLib (v1.8.72)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cache = Join-Path $PWD "native\tdlib\.cache"
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          $archive = Join-Path $cache "td-${env:TDLIB_VERSION}.tar.gz"
+          $src = Join-Path $cache "td-${env:TDLIB_VERSION}"
+          $build = Join-Path $env:RUNNER_TEMP "tdlib-build"
+          Invoke-WebRequest -Uri "https://github.com/tdlib/td/archive/refs/tags/v${env:TDLIB_VERSION}.tar.gz" -OutFile $archive
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLower()
+          if ($hash -ne $env:TDLIB_SHA256) { throw "TDLib SHA256 mismatch: $hash" }
+          tar -xzf $archive -C $cache
+          cmake -S $src -B $build -A x64 `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake"
+          cmake --build $build --config Release --target tdjson --parallel
+          if (-not (Test-Path "$build\Release\tdjson.dll")) { throw "Missing tdjson.dll" }
+
+      - name: Collect license evidence
+        run: |
+          mkdir -p dist
+          python -B release/licenses.py --output dist/licenses
+
+      - name: Build TeleRush Rune binary (Windows)
+        env:
+          TELERUSH_TDLIB_DEV_ROOT: ""
+          TELERUSH_API_ID: ${{ secrets.TELERUSH_API_ID }}
+          TELERUSH_API_HASH: ${{ secrets.TELERUSH_API_HASH }}
+        run: |
+          cargo build --release --manifest-path prototypes/rune/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Package Windows zip archive
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = Join-Path $PWD "dist\TeleRush-${env:TAG}-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "$pkg\licenses" | Out-Null
+          Copy-Item "prototypes\rune\target\x86_64-pc-windows-msvc\release\telerush-rune.exe" "$pkg\telerush-rune.exe"
+          Copy-Item "$env:RUNNER_TEMP\tdlib-build\Release\tdjson.dll" "$pkg\tdjson.dll"
+          Get-ChildItem "$env:RUNNER_TEMP\tdlib-build\Release\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $pkg -Force
+          Copy-Item -Recurse "dist\licenses\*" "$pkg\licenses\" -Force
+          Compress-Archive -Path "$pkg" -DestinationPath "dist\TeleRush-${env:TAG}-windows-x86_64.zip" -Force
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/TeleRush-${{ steps.meta.outputs.tag }}-windows-x86_64.zip
+
+  publish-release:
+    needs: [release-macos, release-linux, release-windows]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum TeleRush-* manifest.json > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.release-macos.outputs.tag }}
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/release-notes.md"
           cat <<EOF > "$notes"
-          ## TeleRush ${TAG} (macOS Apple Silicon Alpha)
+          ## TeleRush ${TAG} (macOS, Linux & Windows Alpha)
 
-          Calm speed for Telegram on macOS. Experimental, unofficial native desktop client for Apple Silicon.
+          Calm speed for Telegram on desktop. Experimental, unofficial native client powered by Rune and TDLib ${TDLIB_VERSION}.
 
           ### Assets
-          - \`TeleRush-${TAG}-arm64.dmg\`: drag-and-drop macOS installer (Apple Silicon, macOS ${MIN_OS}+)
-          - \`TeleRush-${TAG}-arm64.zip\`: standalone \`TeleRush.app\` archive
+          - **macOS (Apple Silicon, macOS ${MACOS_MIN_OS}+)**:
+            - \`TeleRush-${TAG}-arm64.dmg\`: drag-and-drop installer containing \`TeleRush.app\`
+            - \`TeleRush-${TAG}-arm64.zip\`: standalone \`TeleRush.app\` archive
+          - **Linux (x86_64)**:
+            - \`TeleRush-${TAG}-linux-x86_64.tar.gz\`: \`telerush-rune\` binary + \`libtdjson.so\`
+          - **Windows (x86_64)**:
+            - \`TeleRush-${TAG}-windows-x86_64.zip\`: \`telerush-rune.exe\` + \`tdjson.dll\`
           - \`SHA256SUMS\` and \`manifest.json\`: checksums and build metadata
 
-          ### Ad-hoc signing and Gatekeeper notice
-          This alpha build is **ad-hoc signed** and **not notarized** with an Apple Developer ID.
-          If macOS Gatekeeper blocks launching \`TeleRush.app\`, right-click the app in \`/Applications\` and choose **Open**, or run:
+          ### macOS Gatekeeper notice
+          The macOS build is **ad-hoc signed** and **not notarized** with an Apple Developer ID.
+          If Gatekeeper blocks \`TeleRush.app\`, right-click it in \`/Applications\` and choose **Open**, or run:
 
           \`\`\`sh
           xattr -cr /Applications/TeleRush.app
           \`\`\`
           EOF
           gh release create "$TAG" \
-            "dist/package/TeleRush-${TAG}-arm64.dmg" \
-            "dist/package/TeleRush-${TAG}-arm64.zip" \
-            "dist/package/SHA256SUMS" \
-            "dist/package/manifest.json" \
+            "artifacts/TeleRush-${TAG}-arm64.dmg" \
+            "artifacts/TeleRush-${TAG}-arm64.zip" \
+            "artifacts/TeleRush-${TAG}-linux-x86_64.tar.gz" \
+            "artifacts/TeleRush-${TAG}-windows-x86_64.zip" \
+            "artifacts/SHA256SUMS" \
+            "artifacts/manifest.json" \
             --title "TeleRush ${TAG}" \
             --notes-file "$notes" \
             --prerelease

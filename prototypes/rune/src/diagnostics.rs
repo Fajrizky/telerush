@@ -312,7 +312,7 @@ pub fn probe_staggered(
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 fn read_ps_sample(pid: u32) -> Option<Sample> {
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "%cpu=,rss=", "-p", &pid.to_string()])
@@ -325,7 +325,12 @@ fn read_ps_sample(pid: u32) -> Option<Sample> {
     parse_ps_output(text)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(unix)))]
+fn read_ps_sample(_pid: u32) -> Option<Sample> {
+    None
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
 fn read_footprint_bytes(pid: u32) -> Option<u64> {
     use std::process::Stdio;
     let out = std::process::Command::new("/usr/bin/footprint")
@@ -342,7 +347,12 @@ fn read_footprint_bytes(pid: u32) -> Option<u64> {
     parse_footprint_output(text)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(target_os = "macos")))]
+fn read_footprint_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
 fn read_total_ram_bytes() -> Option<u64> {
     let out = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.memsize"])
@@ -354,7 +364,12 @@ fn read_total_ram_bytes() -> Option<u64> {
     std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(target_os = "macos")))]
+fn read_total_ram_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(all(not(test), unix))]
 fn read_disk_usage_bytes() -> Option<(u64, u64)> {
     let out = std::process::Command::new("/bin/df")
         .args(["-k", "/"])
@@ -365,6 +380,11 @@ fn read_disk_usage_bytes() -> Option<(u64, u64)> {
     }
     let text = std::str::from_utf8(&out.stdout).ok()?;
     parse_df_k_output(text)
+}
+
+#[cfg(all(not(test), not(unix)))]
+fn read_disk_usage_bytes() -> Option<(u64, u64)> {
+    None
 }
 
 pub fn build_sparkline_shape(

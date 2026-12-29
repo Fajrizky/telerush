@@ -104,11 +104,19 @@ fn dispatch(session: std::sync::Weak<()>) -> Result<(), &'static str> {
     std::thread::Builder::new()
         .spawn(move || {
             if session.upgrade().is_some() {
+                #[cfg(target_os = "macos")]
                 let _ = Command::new("/usr/bin/osascript")
                     .args([
                         "-e",
                         r#"display notification "New message" with title "TeleRush""#,
                     ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                #[cfg(target_os = "linux")]
+                let _ = Command::new("notify-send")
+                    .args(["TeleRush", "New message"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
