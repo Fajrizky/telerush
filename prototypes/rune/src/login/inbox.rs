@@ -17,8 +17,8 @@ use std::{
 use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
-    Attachment, Chat, ChatKind, ForumTopic, Message, Preview, ReplyInfo, Request, RichMedia,
-    Snapshot, Transfer, is_safe_download_path, load_image_preview, read_text_preview,
+    Attachment, Chat, ChatKind, ConnectionState, ForumTopic, Message, Preview, ReplyInfo, Request,
+    RichMedia, Snapshot, Transfer, is_safe_download_path, load_image_preview, read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -635,6 +635,8 @@ fn chats_version(inbox: &Inbox, row_indices: &[usize]) -> u64 {
             c.marked_unread.hash(&mut h);
             c.pinned.hash(&mut h);
             c.typing.hash(&mut h);
+            c.online.hash(&mut h);
+            c.status.as_ref().hash(&mut h);
             c.muted.hash(&mut h);
             c.last_date.hash(&mut h);
             c.last_outgoing.hash(&mut h);
@@ -3974,6 +3976,37 @@ mod tests {
         assert!(rt.find("rich-media").is_some());
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
+
+    #[test]
+    fn connection_banner_and_private_online_status_render() {
+        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.connection = ConnectionState::WaitingForNetwork;
+                i.snapshot.chats[0].online = true;
+                i.snapshot.chats[0].status = "Online".into();
+            }
+        });
+        frame(&mut rt);
+        assert!(rt.find("connection-banner").is_some());
+        assert!(rt.find("online-dot").is_some());
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.chats[0].online = true;
+                i.snapshot.chats[0].status = "Online".into();
+            }
+        });
+        frame(&mut rt);
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Online"))
+        );
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
 }
 
 impl Inbox {
@@ -4355,6 +4388,12 @@ impl Style {
             line1 = line1.child(
                 self.copy(c.kind.label(), 11.0, 500.0, self.muted)
                     .key("chat-kind"),
+            );
+        } else if c.online {
+            line1 = line1.child(
+                self.copy("●", 10.0, 600.0, self.teal)
+                    .key("online-dot")
+                    .label("Online"),
             );
         }
         if c.last_date > 0 {
@@ -4867,6 +4906,20 @@ impl Style {
             .h_full()
             .fill(Color::srgb(self.side))
             .child(header_row);
+        if snapshot.connection != ConnectionState::Ready {
+            list_col = list_col.child(
+                row()
+                    .key("connection-banner")
+                    .w_full()
+                    .px(12.0)
+                    .py(6.0)
+                    .fill(Color::srgb(self.selected))
+                    .child(
+                        self.copy(snapshot.connection.label(), 12.0, 600.0, self.teal)
+                            .live_region(LiveRegion::Polite),
+                    ),
+            );
+        }
         if !inbox.account_open {
             list_col = list_col.child(search_row);
             if inbox.global_search_open {
@@ -7308,22 +7361,35 @@ impl Style {
                 true,
                 Login::toggle_info,
             ));
-        let status = if busy {
-            "Loading earlier messages…".into()
+        let (status, status_color) = if busy {
+            ("Loading earlier messages…".into(), self.muted)
         } else if c.typing {
-            "Typing…".into()
+            ("Typing…".into(), self.teal)
+        } else if c.kind == ChatKind::Private && !c.status.is_empty() {
+            (
+                plain_name(&c.status),
+                if c.online { self.teal } else { self.muted },
+            )
         } else if snap.messages.is_empty() && snap.notice.is_none() && c.can_send {
-            "No messages yet. Write the first message below.".into()
+            (
+                "No messages yet. Write the first message below.".into(),
+                self.muted,
+            )
         } else {
-            format!("{} messages loaded", snap.messages.len())
+            (
+                format!("{} messages loaded", snap.messages.len()),
+                self.muted,
+            )
         };
         pane = pane
             .child(controls)
             .child(
-                self.hint(status)
+                self.copy(status, 13.0, 400.0, status_color)
                     .key("history-status")
                     .px(16.0)
                     .pb(6.0)
+                    .w_full()
+                    .wrap()
                     .live_region(LiveRegion::Polite),
             )
             .child(self.hline());

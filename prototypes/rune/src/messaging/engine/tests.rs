@@ -757,3 +757,37 @@ fn jump_to_message_requests_centered_history_and_tracks_target() {
     assert_eq!(s2.jump_target, None);
     assert!(!s2.detached);
 }
+
+#[test]
+fn connection_state_and_user_status_updates_propagate() {
+    let mut e = Engine::default();
+    e.update(&chat(1, 20));
+    e.update(&json!({
+        "@type":"updateConnectionState",
+        "state":{"@type":"connectionStateWaitingForNetwork"}
+    }));
+    e.update(&json!({
+        "@type":"updateUserStatus",
+        "user_id":1,
+        "status":{"@type":"userStatusOnline","expires":9999}
+    }));
+    let s = e.snapshot().unwrap();
+    assert_eq!(s.connection, ConnectionState::WaitingForNetwork);
+    assert!(s.chats[0].online);
+    assert_eq!(s.chats[0].status.as_ref(), "Online");
+
+    e.update(&json!({
+        "@type":"updateConnectionState",
+        "state":{"@type":"connectionStateReady"}
+    }));
+    e.update(&json!({
+        "@type":"updateUserStatus",
+        "user_id":1,
+        "status":{"@type":"userStatusRecently"}
+    }));
+    e.published = None;
+    let s2 = e.snapshot().unwrap();
+    assert_eq!(s2.connection, ConnectionState::Ready);
+    assert!(!s2.chats[0].online);
+    assert_eq!(s2.chats[0].status.as_ref(), "Last seen recently");
+}

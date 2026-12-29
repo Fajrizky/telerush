@@ -133,8 +133,29 @@ pub struct SearchHit {
     pub date: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ConnectionState {
+    #[default]
+    Ready,
+    Connecting,
+    Updating,
+    WaitingForNetwork,
+}
+
+impl ConnectionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Connected",
+            Self::Connecting => "Connecting…",
+            Self::Updating => "Updating…",
+            Self::WaitingForNetwork => "Waiting for network…",
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Snapshot {
+    pub connection: ConnectionState,
     pub chats: Vec<Chat>,
     pub active: Option<i64>,
     pub active_topic: Option<i64>,
@@ -175,6 +196,8 @@ pub struct Chat {
     pub can_photo: bool,
     pub can_document: bool,
     pub typing: bool,
+    pub status: Arc<str>,
+    pub online: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]

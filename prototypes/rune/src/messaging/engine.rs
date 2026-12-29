@@ -1,6 +1,6 @@
 use super::{
-    Chat, ChatKind, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo, Request, RichMedia,
-    SearchHit, Snapshot, media, notifications::Alerts,
+    Chat, ChatKind, ConnectionState, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo,
+    Request, RichMedia, SearchHit, Snapshot, media, notifications::Alerts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -78,6 +78,7 @@ struct Conversation {
     last_read_outbox_id: i64,
     supergroup_id: i64,
     basic_group_id: i64,
+    private_user_id: i64,
     protected: bool,
     muted: Option<bool>,
     typing_since: Option<Instant>,
@@ -127,6 +128,23 @@ impl Conversation {
             self.row.last_outgoing = message["is_outgoing"] == true;
             self.row.last_read = self.row.last_outgoing && self.last_id <= self.last_read_outbox_id;
         }
+    }
+}
+
+fn parse_user_status(status: &Value) -> (Arc<str>, bool) {
+    match kind(status) {
+        "userStatusOnline" => ("Online".into(), true),
+        "userStatusRecently" => ("Last seen recently".into(), false),
+        "userStatusLastWeek" => ("Last seen within a week".into(), false),
+        "userStatusLastMonth" => ("Last seen within a month".into(), false),
+        "userStatusOffline" => {
+            if number(&status["was_online"]) > 0 {
+                ("Last seen offline".into(), false)
+            } else {
+                ("Offline".into(), false)
+            }
+        }
+        _ => (Arc::default(), false),
     }
 }
 
@@ -267,6 +285,8 @@ pub(crate) struct Engine {
     supergroups: BTreeMap<i64, SupergroupMeta>,
     basic_groups: BTreeMap<i64, u32>,
     users: BTreeMap<i64, Arc<str>>,
+    user_statuses: HashMap<i64, (Arc<str>, bool)>,
+    connection: ConnectionState,
     active: Option<i64>,
     active_topic: Option<i64>,
     viewing_all_messages: bool,
@@ -936,10 +956,14 @@ impl Engine {
         let ty = &v["type"];
         let mut supergroup_id = 0;
         let mut basic_group_id = 0;
+        let mut private_user_id = 0;
         let mut member_count = 0u32;
         let mut is_forum = false;
         let chat_kind = match kind(ty) {
-            "chatTypePrivate" => ChatKind::Private,
+            "chatTypePrivate" => {
+                private_user_id = number(&ty["user_id"]);
+                ChatKind::Private
+            }
             "chatTypeBasicGroup" => {
                 basic_group_id = number(&ty["basic_group_id"]);
                 member_count = self.basic_groups.get(&basic_group_id).copied().unwrap_or(0);
@@ -963,6 +987,14 @@ impl Engine {
             }
             _ => return,
         };
+        let (status, online) = if private_user_id != 0 {
+            self.user_statuses
+                .get(&private_user_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            (Arc::default(), false)
+        };
         let mut c = Conversation {
             row: Chat {
                 id,
@@ -972,11 +1004,14 @@ impl Engine {
                 is_forum,
                 unread: number(&v["unread_count"]).max(0) as u32,
                 marked_unread: v["is_marked_as_unread"] == true,
+                status,
+                online,
                 ..Default::default()
             },
             last_read_outbox_id: number(&v["last_read_outbox_message_id"]),
             supergroup_id,
             basic_group_id,
+            private_user_id,
             protected: v["has_protected_content"] == true,
             ..Default::default()
         };
@@ -1442,6 +1477,35 @@ impl Engine {
                     }
                 }
             }
+            "updateConnectionState" => {
+                let next = match kind(&v["state"]) {
+                    "connectionStateReady" => ConnectionState::Ready,
+                    "connectionStateConnecting" | "connectionStateConnectingToProxy" => {
+                        ConnectionState::Connecting
+                    }
+                    "connectionStateUpdating" => ConnectionState::Updating,
+                    "connectionStateWaitingForNetwork" => ConnectionState::WaitingForNetwork,
+                    _ => self.connection,
+                };
+                if next != self.connection {
+                    self.connection = next;
+                    self.dirty = true;
+                }
+            }
+            "updateUserStatus" => {
+                let id = number(&v["user_id"]);
+                if id != 0 {
+                    let (status, online) = parse_user_status(&v["status"]);
+                    self.user_statuses.insert(id, (status.clone(), online));
+                    for c in self.chats.values_mut() {
+                        if c.private_user_id == id {
+                            c.row.status = status.clone();
+                            c.row.online = online;
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
             "updateUser" => {
                 let u = &v["user"];
                 let id = number(&u["id"]);
@@ -1450,6 +1514,17 @@ impl Engine {
                     self.users.pop_first();
                 }
                 self.users.insert(id, name.trim().into());
+                if !u["status"].is_null() && id != 0 {
+                    let (status, online) = parse_user_status(&u["status"]);
+                    self.user_statuses.insert(id, (status.clone(), online));
+                    for c in self.chats.values_mut() {
+                        if c.private_user_id == id {
+                            c.row.status = status.clone();
+                            c.row.online = online;
+                            self.dirty = true;
+                        }
+                    }
+                }
                 self.dirty |= self.messages.values().any(|m| m.user == id);
             }
             "updateNewMessage" => self.live(&v["message"], 0, false),
@@ -1621,6 +1696,7 @@ impl Engine {
         self.dirty = false;
         self.published = Some(Instant::now());
         Some(Snapshot {
+            connection: self.connection,
             chats: chats
                 .into_iter()
                 .map(|c| {
