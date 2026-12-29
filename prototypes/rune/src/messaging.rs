@@ -32,6 +32,10 @@ pub enum Request {
     Close,
     Older(i64),
     Latest(i64),
+    JumpToMessage {
+        chat: i64,
+        message_id: i64,
+    },
     Send {
         chat: i64,
         text: String,
@@ -139,6 +143,7 @@ pub struct Snapshot {
     pub loading_topics: bool,
     pub more_topics: bool,
     pub pinned_message: Option<PinnedMessage>,
+    pub jump_target: Option<i64>,
     pub global_search_results: Vec<SearchHit>,
     pub searching_global: bool,
     pub messages: Vec<Message>,

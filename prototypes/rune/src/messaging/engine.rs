@@ -256,6 +256,7 @@ impl Entry {
 struct History {
     tag: String,
     before: i64,
+    jump: Option<i64>,
     // A history response can predate a deletion or edit on the update stream.
     changes: HashMap<i64, Option<Value>>,
 }
@@ -275,6 +276,7 @@ pub(crate) struct Engine {
     topics_offset: (i64, i64, i64),
     pinned_message: Option<PinnedMessage>,
     pinned_req: Option<String>,
+    jump_target: Option<i64>,
     global_search_req: Option<String>,
     global_search_results: Vec<SearchHit>,
     messages: BTreeMap<i64, Entry>,
@@ -334,6 +336,7 @@ impl Engine {
         self.topics_offset = (0, 0, 0);
         self.pinned_message = None;
         self.pinned_req = None;
+        self.jump_target = None;
         self.messages.clear();
         self.history = None;
         self.older = false;
@@ -419,10 +422,37 @@ impl Engine {
             self.messages.clear();
             self.detached = false;
             self.older = false;
+            self.jump_target = None;
         }
         self.history = Some(History {
             tag,
             before,
+            jump: None,
+            changes: HashMap::new(),
+        });
+        self.dirty = true;
+    }
+
+    fn load_jump(&mut self, chat: i64, message_id: i64) {
+        let tag = self.queue(
+            "jump",
+            json!({
+                "@type":"getChatHistory",
+                "chat_id":chat,
+                "from_message_id":message_id,
+                "offset":-15,
+                "limit":40,
+                "only_local":false
+            }),
+        );
+        self.messages.clear();
+        self.detached = true;
+        self.older = true;
+        self.jump_target = Some(message_id);
+        self.history = Some(History {
+            tag,
+            before: 0,
+            jump: Some(message_id),
             changes: HashMap::new(),
         });
         self.dirty = true;
@@ -591,6 +621,17 @@ impl Engine {
                 }
             }
             Request::Latest(chat) if self.active == Some(chat) => self.load(chat, 0),
+            Request::JumpToMessage { chat, message_id }
+                if message_id > 0 && self.chats.get(&chat).is_some_and(|c| c.order > 0) =>
+            {
+                if self.active != Some(chat) {
+                    self.close();
+                    self.active = Some(chat);
+                    self.queue("open", json!({"@type":"openChat","chat_id":chat}));
+                    self.load_pinned(chat);
+                }
+                self.load_jump(chat, message_id);
+            }
             Request::Send { chat, text } => {
                 if !self.target(chat).is_some_and(|c| c.row.can_send) {
                     self.warn("Cannot send a message to this chat.");
@@ -1133,7 +1174,11 @@ impl Engine {
                 m
             });
         }
-        self.older = advanced;
+        self.older = advanced || h.jump.is_some();
+        if h.jump.is_some() {
+            self.detached = true;
+            self.jump_target = h.jump;
+        }
         while self.messages.len() > WINDOW {
             if h.before == 0 {
                 self.messages.pop_first();
@@ -1592,6 +1637,7 @@ impl Engine {
             loading_topics: self.topics_loading.is_some(),
             more_topics: self.more_topics,
             pinned_message: self.pinned_message.clone(),
+            jump_target: self.jump_target,
             global_search_results: self.global_search_results.clone(),
             searching_global: self.global_search_req.is_some(),
             messages,

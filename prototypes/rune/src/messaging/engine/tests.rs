@@ -716,3 +716,44 @@ fn rich_media_parses_poll_voice_video_and_sticker() {
         })
     );
 }
+
+#[test]
+fn jump_to_message_requests_centered_history_and_tracks_target() {
+    let mut e = Engine::default();
+    e.update(&chat(1, 20));
+    e.request(Request::JumpToMessage {
+        chat: 1,
+        message_id: 500,
+    });
+    let reqs = e.take_requests();
+    assert!(
+        reqs.iter()
+            .any(|r| kind(r) == "openChat" && r["chat_id"] == 1)
+    );
+    let hist = reqs
+        .iter()
+        .find(|r| kind(r) == "getChatHistory")
+        .expect("getChatHistory for jump");
+    assert_eq!(hist["from_message_id"], 500);
+    assert_eq!(hist["offset"], -15);
+    assert_eq!(hist["limit"], 40);
+
+    page(
+        &mut e,
+        hist,
+        vec![message(1, 499), message(1, 500), message(1, 501)],
+    );
+    let s = e.snapshot().unwrap();
+    assert_eq!(s.jump_target, Some(500));
+    assert!(s.detached);
+    assert_eq!(
+        s.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![499, 500, 501]
+    );
+
+    e.request(Request::Latest(1));
+    e.published = None;
+    let s2 = e.snapshot().unwrap();
+    assert_eq!(s2.jump_target, None);
+    assert!(!s2.detached);
+}

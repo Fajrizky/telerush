@@ -96,6 +96,7 @@ pub(super) struct Inbox {
     find: TextEdit,
     find_active: usize,
     selected_message: Option<i64>,
+    highlighted_message: Option<i64>,
     copied_msg: Option<(i64, i64)>,
     editing_message: Option<(i64, i64)>,
     deleting_message: Option<(i64, i64)>,
@@ -671,6 +672,10 @@ impl Login {
     }
 
     fn select(&mut self, id: Option<i64>, tx: &mut Tx) {
+        self.select_with_jump(id, None, tx);
+    }
+
+    fn select_with_jump(&mut self, id: Option<i64>, jump: Option<i64>, tx: &mut Tx) {
         let Step::Ready(i) = &mut self.step else {
             return;
         };
@@ -712,6 +717,7 @@ impl Login {
         i.find = TextEdit::default();
         i.find_active = 0;
         i.selected_message = None;
+        i.highlighted_message = jump;
         i.copied_msg = None;
         i.editing_message = None;
         i.deleting_message = None;
@@ -729,7 +735,14 @@ impl Login {
                 i.focus_message = false;
                 tx.focus(field_key(id), true);
             }
-            self.request(Request::Open(id));
+            if let Some(message_id) = jump {
+                self.request(Request::JumpToMessage {
+                    chat: id,
+                    message_id,
+                });
+            } else {
+                self.request(Request::Open(id));
+            }
         } else {
             if let Some(anchor) = i.list_anchor.take() {
                 tx.scroll_to_anchor(anchor);
@@ -739,6 +752,25 @@ impl Login {
                 tx.focus_when_shown(chat_key(id), true);
             }
             self.request(Request::Close);
+        }
+    }
+
+    fn jump_to_message(&mut self, chat_id: i64, message_id: i64, tx: &mut Tx) {
+        let Step::Ready(i) = &mut self.step else {
+            return;
+        };
+        if i.selected == Some(chat_id) && i.snapshot.active == Some(chat_id) {
+            i.highlighted_message = Some(message_id);
+            if i.snapshot.messages.iter().any(|m| m.id == message_id) {
+                tx.scroll_into_view(message_key(chat_id, message_id));
+                return;
+            }
+            self.request(Request::JumpToMessage {
+                chat: chat_id,
+                message_id,
+            });
+        } else {
+            self.select_with_jump(Some(chat_id), Some(message_id), tx);
         }
     }
 
@@ -3779,13 +3811,17 @@ mod tests {
 
     #[test]
     fn pinned_message_banner_renders_in_conversation() {
-        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
         rt.click("chat-1");
         event(&mut rt, Some(1));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
         rt.update(|s, _| {
             if let Step::Ready(i) = &mut s.step {
                 i.snapshot.pinned_message = Some(telerush_rune::messaging::PinnedMessage {
-                    message_id: 11,
+                    message_id: 99,
                     sender: "Sam".into(),
                     snippet: "Meeting at 3pm".into(),
                 });
@@ -3793,6 +3829,16 @@ mod tests {
         });
         frame(&mut rt);
         assert!(rt.find("pinned-banner").is_some());
+        rt.click("pinned-banner");
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::JumpToMessage {
+                chat: 1,
+                message_id: 99
+            }))
+        ));
+        assert_eq!(rt.state.inbox().unwrap().highlighted_message, Some(99));
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
 
@@ -3901,8 +3947,12 @@ mod tests {
         assert_eq!(rt.state.inbox().unwrap().selected, Some(1));
         assert!(matches!(
             rx.try_recv(),
-            Ok(Command::Messaging(Request::Open(1)))
+            Ok(Command::Messaging(Request::JumpToMessage {
+                chat: 1,
+                message_id: 42
+            }))
         ));
+        assert_eq!(rt.state.inbox().unwrap().highlighted_message, Some(42));
     }
 
     #[test]
@@ -4041,7 +4091,19 @@ impl Inbox {
 
     pub(super) fn update(&mut self, next: Snapshot, tx: &mut Tx) {
         let first = self.snapshot.chats.is_empty();
+        let jump_target = next.jump_target;
+        let active_chat = next.active;
         self.snapshot = next;
+        if let Some(mid) = jump_target {
+            if self.highlighted_message != Some(mid) {
+                self.highlighted_message = Some(mid);
+            }
+            if let Some(chat_id) = active_chat
+                && self.snapshot.messages.iter().any(|m| m.id == mid)
+            {
+                tx.scroll_into_view(message_key(chat_id, mid));
+            }
+        }
         if self.focus_message
             && let Some(id) = self.selected
             && let Some(c) = self.active(id)
@@ -4829,6 +4891,7 @@ impl Style {
                 } else {
                     for hit in &snapshot.global_search_results {
                         let chat_id = hit.chat_id;
+                        let message_id = hit.message_id;
                         results = results.child(
                             col()
                                 .key(format!("gsearch-{}-{}", hit.chat_id, hit.message_id))
@@ -4852,7 +4915,7 @@ impl Style {
                                     if let Step::Ready(i) = &mut s.step {
                                         i.global_search_open = false;
                                     }
-                                    s.select(Some(chat_id), tx);
+                                    s.jump_to_message(chat_id, message_id, tx);
                                 })
                                 .child(
                                     self.copy(plain_name(&hit.chat_title), 13.0, 600.0, self.teal)
@@ -5612,12 +5675,14 @@ impl Style {
         density: Density,
         active_match: Option<i64>,
         selected_message: Option<i64>,
+        highlighted_message: Option<i64>,
         copied: bool,
         thumb: Option<&(u32, u32, Pixels)>,
     ) -> El {
         let m = &messages[n];
         let id = m.id;
         let is_selected = selected_message == Some(id);
+        let is_highlighted = highlighted_message == Some(id);
         let same =
             n > 0 && messages[n - 1].sender == m.sender && messages[n - 1].outgoing == m.outgoing;
         let meta = message_meta_text(m);
@@ -5655,6 +5720,7 @@ impl Style {
             .focus_ring(2.0, 2.0, Color::srgb(self.teal))
             .on_press(move |s: &mut Login, _: &mut Tx| {
                 if let Step::Ready(i) = &mut s.step {
+                    i.highlighted_message = None;
                     i.selected_message = if i.selected_message == Some(id) {
                         None
                     } else {
@@ -5672,7 +5738,7 @@ impl Style {
                 }
             });
         }
-        if active_match == Some(id) {
+        if active_match == Some(id) || is_highlighted {
             item = item.border(2.0, Color::srgb(self.teal));
         } else if is_selected {
             item = item.border(1.5, Color::srgb(self.teal));
@@ -5699,7 +5765,7 @@ impl Style {
             );
         }
         if let Some(reply) = &m.reply_to {
-            let jump_key = message_key(chat, reply.message_id);
+            let reply_id = reply.message_id;
             let quote_label = format!("{}: {}", reply.sender, reply.snippet);
             item = item.child(
                 row()
@@ -5710,8 +5776,8 @@ impl Style {
                     .center_y()
                     .focusable(true)
                     .press_on_return()
-                    .on_press(move |_: &mut Login, tx: &mut Tx| {
-                        tx.scroll_into_view(jump_key.clone());
+                    .on_press(move |s: &mut Login, tx: &mut Tx| {
+                        s.jump_to_message(chat, reply_id, tx);
                     })
                     .child(
                         col()
@@ -7333,7 +7399,7 @@ impl Style {
             return pane.child(self.attachment_viewer(v, i.viewer_copied));
         }
         if let Some(pinned) = &snap.pinned_message {
-            let jump_key = message_key(id, pinned.message_id);
+            let pinned_id = pinned.message_id;
             let snippet = format!("Pinned · {}", plain_name(&pinned.snippet));
             pane = pane
                 .child(
@@ -7355,8 +7421,8 @@ impl Style {
                         .press_on_return()
                         .focus_ring(2.0, -2.0, Color::srgb(self.teal))
                         .hover(Color::srgb(self.teal).alpha(0.08))
-                        .on_press(move |_: &mut Login, tx: &mut Tx| {
-                            tx.scroll_into_view(jump_key.clone());
+                        .on_press(move |s: &mut Login, tx: &mut Tx| {
+                            s.jump_to_message(id, pinned_id, tx);
                         })
                         .child(
                             col()
@@ -7482,6 +7548,7 @@ impl Style {
         let can_send = c.can_send;
         let density = settings.density;
         let selected_message = i.selected_message;
+        let highlighted_message = i.highlighted_message;
         pane.child(
             col()
                 .key(timeline_key(id))
@@ -7532,6 +7599,7 @@ impl Style {
                                     density,
                                     active_match,
                                     selected_message,
+                                    highlighted_message,
                                     inbox.copied_msg == Some((id, msg_id)),
                                     thumb,
                                 )
@@ -7543,6 +7611,7 @@ impl Style {
                             density as u8,
                             active_match,
                             selected_message,
+                            highlighted_message,
                             i.copied_msg,
                             i.thumbnails.len(),
                             messages_version(&snap.messages),
