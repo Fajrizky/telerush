@@ -63,7 +63,11 @@ pub(super) fn delete(account: &str) -> Result<()> {
 fn remove_session_data(root: &Path, home: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let expected = home.join("Library/Application Support/TeleRush");
-    let metadata = std::fs::symlink_metadata(root)?;
+    let metadata = match std::fs::symlink_metadata(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(meta) => meta,
+    };
     let home_meta = std::fs::symlink_metadata(home)?;
     if !metadata.is_dir() || metadata.uid() != home_meta.uid() {
         return Err(std::io::Error::other("unsafe root"));
@@ -403,6 +407,25 @@ mod tests {
         assert!(!root.join("db").exists());
         assert!(!root.join("files").exists());
         assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"safe");
+        assert!(remove_session_data(&root, &home).is_ok());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_succeeds_when_session_root_is_absent() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "telerush-cleanup-absent-{}-{nonce}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        let root = home.join("Library/Application Support/TeleRush");
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(!root.exists());
         assert!(remove_session_data(&root, &home).is_ok());
         let _ = std::fs::remove_dir_all(base);
     }

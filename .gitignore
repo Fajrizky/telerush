@@ -13,6 +13,7 @@ zig-out/
 *.dmg
 *.app/
 .DS_Store
+.openidea/
 
 # Local observations
 *.log
