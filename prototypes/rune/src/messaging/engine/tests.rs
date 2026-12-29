@@ -44,10 +44,7 @@ fn early_chats_main_order_filters_and_pagination() {
     for id in [1, 2, 1, 3] {
         e.update(&chat(id, if id == 3 { big - 1 } else { big }));
     }
-    for ty in [
-        json!({"@type":"chatTypeSecret"}),
-        json!({"@type":"chatTypeSupergroup","is_channel":true}),
-    ] {
+    for ty in [json!({"@type":"chatTypeSecret"})] {
         let mut unsupported = chat(4, big);
         unsupported["chat"]["type"] = ty;
         e.update(&unsupported);
@@ -353,4 +350,143 @@ fn edit_and_delete_require_outgoing_settled_message_in_active_chat() {
     assert_eq!(del_req["chat_id"], 1);
     assert_eq!(del_req["message_ids"], json!([5]));
     assert_eq!(del_req["revoke"], true);
+}
+
+#[test]
+fn channels_are_accepted_muted_independently_and_resolve_sender() {
+    let mut e = Engine::default();
+    let channel_chat = json!({"@type":"updateNewChat","chat":{
+        "id":90,"title":"TeleRush News",
+        "type":{"@type":"chatTypeSupergroup","supergroup_id":7,"is_channel":true},
+        "permissions":{"can_send_basic_messages":false},
+        "notification_settings":{"use_default_mute_for":true,"mute_for":0},
+        "positions":[{"list":{"@type":"chatListMain"},"order":"100"}]
+    }});
+    e.update(&channel_chat);
+    e.update(&json!({"@type":"updateSupergroup","supergroup":{
+        "id":7,"is_channel":true,"is_forum":false,"member_count":1250
+    }}));
+    e.update(&json!({"@type":"updateScopeNotificationSettings",
+        "scope":{"@type":"notificationSettingsScopeChannelChats"},
+        "notification_settings":{"mute_for":3600}
+    }));
+    let s = e.snapshot().unwrap();
+    let ch = s.chats.iter().find(|c| c.id == 90).unwrap();
+    assert_eq!(ch.kind, ChatKind::Channel);
+    assert_eq!(ch.member_count, 1250);
+    assert!(ch.muted);
+    assert!(!ch.can_send);
+
+    e.request(Request::Open(90));
+    let hist = take(&mut e, "getChatHistory");
+    let post = json!({
+        "@type":"message","chat_id":90,"id":1,"is_outgoing":false,
+        "sender_id":{"@type":"messageSenderChat","chat_id":90},
+        "content":{"@type":"messageText","text":{"text":"Release note"}}
+    });
+    page(&mut e, &hist, vec![post]);
+    e.published = None;
+    let s2 = e.snapshot().unwrap();
+    assert_eq!(s2.messages[0].sender.as_ref(), "TeleRush News");
+}
+
+#[test]
+fn forum_topics_load_filter_messages_and_send_with_thread_id() {
+    let mut e = Engine::default();
+    // Arrival order test: updateSupergroup before updateNewChat.
+    e.update(&json!({"@type":"updateSupergroup","supergroup":{
+        "id":42,"is_channel":false,"is_forum":true,"member_count":88
+    }}));
+    e.update(&json!({"@type":"updateNewChat","chat":{
+        "id":77,"title":"Rust Community",
+        "type":{"@type":"chatTypeSupergroup","supergroup_id":42,"is_channel":false},
+        "permissions":{"can_send_basic_messages":true},
+        "positions":[{"list":{"@type":"chatListMain"},"order":"200"}]
+    }}));
+    e.request(Request::Open(77));
+    let topics_req = take(&mut e, "getForumTopics");
+    assert_eq!(topics_req["chat_id"], 77);
+    e.update(&json!({
+        "@type":"forumTopics",
+        "@extra":topics_req["@extra"],
+        "topics":[
+            {
+                "info":{"message_thread_id":10,"name":"General","is_general":true,"is_closed":false},
+                "unread_count":3,"is_pinned":true,
+                "last_message":{"id":5,"date":200,"content":{"@type":"messageText","text":{"text":"Hi"}}}
+            },
+            {
+                "info":{"message_thread_id":20,"name":"Closed Topic","is_general":false,"is_closed":true},
+                "unread_count":0,"is_pinned":false,
+                "last_message":{"id":6,"date":100,"content":{"@type":"messageText","text":{"text":"Locked"}}}
+            }
+        ],
+        "next_offset_date":0,"next_offset_message_id":0,"next_offset_message_thread_id":0
+    }));
+    e.published = None;
+    let s = e.snapshot().unwrap();
+    assert_eq!(s.chats[0].kind, ChatKind::Forum);
+    assert_eq!(s.chats[0].member_count, 88);
+    assert!(s.chats[0].is_forum);
+    assert_eq!(s.topics.len(), 2);
+    assert_eq!(s.topics[0].thread_id, 10);
+
+    // Opening topic 10 loads thread history.
+    e.request(Request::OpenTopic {
+        chat: 77,
+        thread_id: 10,
+    });
+    let hist = take(&mut e, "getMessageThreadHistory");
+    assert_eq!(hist["message_thread_id"], 10);
+    page(
+        &mut e,
+        &hist,
+        vec![
+            json!({"@type":"message","chat_id":77,"id":1,"message_thread_id":10,"is_outgoing":false,
+                "sender_id":{"@type":"messageSenderUser","user_id":10},
+                "content":{"@type":"messageText","text":{"text":"Topic 10"}}}),
+            json!({"@type":"message","chat_id":77,"id":2,"message_thread_id":20,"is_outgoing":false,
+                "sender_id":{"@type":"messageSenderUser","user_id":10},
+                "content":{"@type":"messageText","text":{"text":"Topic 20 leak"}}}),
+        ],
+    );
+    // Live update from topic 20 must not leak into topic 10.
+    e.update(&json!({"@type":"updateNewMessage","message":{
+        "@type":"message","chat_id":77,"id":3,"message_thread_id":20,"is_outgoing":false,
+        "sender_id":{"@type":"messageSenderUser","user_id":10},
+        "content":{"@type":"messageText","text":{"text":"Should not leak"}}
+    }}));
+    e.published = None;
+    let s2 = e.snapshot().unwrap();
+    assert_eq!(s2.active_topic, Some(10));
+    assert_eq!(s2.messages.len(), 1);
+    assert_eq!(s2.messages[0].text.as_ref(), "Topic 10");
+
+    // Sending inside topic 10 carries message_thread_id: 10.
+    e.request(Request::Send {
+        chat: 77,
+        text: "Reply in topic".into(),
+    });
+    let send_req = take(&mut e, "sendMessage");
+    assert_eq!(send_req["message_thread_id"], 10);
+
+    // Closed topic blocks send.
+    e.request(Request::OpenTopic {
+        chat: 77,
+        thread_id: 20,
+    });
+    let _ = take(&mut e, "getMessageThreadHistory");
+    e.request(Request::Send {
+        chat: 77,
+        text: "Should fail".into(),
+    });
+    assert!(e.take_requests().is_empty());
+    assert_eq!(e.notice, Some("This topic is closed."));
+
+    // Closing topic clears messages and active_topic.
+    e.request(Request::CloseTopic(77));
+    e.published = None;
+    let s3 = e.snapshot().unwrap();
+    assert_eq!(s3.active_topic, None);
+    assert!(s3.messages.is_empty());
 }

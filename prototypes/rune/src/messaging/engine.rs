@@ -1,4 +1,4 @@
-use super::{Chat, Message, Request, Snapshot, media, notifications::Alerts};
+use super::{Chat, ChatKind, ForumTopic, Message, Request, Snapshot, media, notifications::Alerts};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -60,19 +60,34 @@ fn preview(content: &Value) -> Arc<str> {
     text(content).chars().take(120).collect::<String>().into()
 }
 
+#[derive(Default, Clone, Copy)]
+struct SupergroupMeta {
+    is_channel: bool,
+    is_forum: bool,
+    member_count: u32,
+}
+
 #[derive(Default)]
 struct Conversation {
     row: Chat,
     order: i64,
     last_id: i64,
     last_read_outbox_id: i64,
-    private: bool,
+    supergroup_id: i64,
+    basic_group_id: i64,
     protected: bool,
     muted: Option<bool>,
     typing_since: Option<Instant>,
 }
 
 impl Conversation {
+    fn is_muted(&self, muted_private: bool, muted_groups: bool, muted_channels: bool) -> bool {
+        self.muted.unwrap_or(match self.row.kind {
+            ChatKind::Private => muted_private,
+            ChatKind::Channel => muted_channels,
+            ChatKind::Group | ChatKind::Forum => muted_groups,
+        })
+    }
     fn permissions(&mut self, p: &Value) {
         self.row.can_send = p["can_send_basic_messages"] == true;
         self.row.can_photo = p["can_send_photos"] == true;
@@ -160,8 +175,16 @@ struct History {
 #[derive(Default)]
 pub(crate) struct Engine {
     chats: BTreeMap<i64, Conversation>,
+    supergroups: BTreeMap<i64, SupergroupMeta>,
+    basic_groups: BTreeMap<i64, u32>,
     users: BTreeMap<i64, Arc<str>>,
     active: Option<i64>,
+    active_topic: Option<i64>,
+    viewing_all_messages: bool,
+    topics: BTreeMap<i64, ForumTopic>,
+    topics_loading: Option<String>,
+    more_topics: bool,
+    topics_offset: (i64, i64, i64),
     messages: BTreeMap<i64, Entry>,
     history: Option<History>,
     older: bool,
@@ -176,6 +199,7 @@ pub(crate) struct Engine {
     alerts: Alerts,
     muted_groups: bool,
     muted_private: bool,
+    muted_channels: bool,
     notifications: bool,
     setting: Option<String>,
     notice: Option<&'static str>,
@@ -210,6 +234,12 @@ impl Engine {
         if let Some(chat) = self.active.take() {
             self.queue("close", json!({"@type":"closeChat","chat_id":chat}));
         }
+        self.active_topic = None;
+        self.viewing_all_messages = false;
+        self.topics.clear();
+        self.topics_loading = None;
+        self.more_topics = false;
+        self.topics_offset = (0, 0, 0);
         self.messages.clear();
         self.history = None;
         self.older = false;
@@ -218,14 +248,71 @@ impl Engine {
         self.dirty = true;
     }
 
-    fn load(&mut self, chat: i64, before: i64) {
+    fn load_topics(&mut self, chat: i64, more: bool) {
+        let (offset_date, offset_message_id, offset_message_thread_id) = if more {
+            self.topics_offset
+        } else {
+            self.topics.clear();
+            self.topics_offset = (0, 0, 0);
+            self.more_topics = false;
+            (0, 0, 0)
+        };
         let tag = self.queue(
-            "history",
+            "topics",
+            json!({
+                "@type":"getForumTopics",
+                "chat_id":chat,
+                "query":"",
+                "offset_date":offset_date,
+                "offset_message_id":offset_message_id,
+                "offset_message_thread_id":offset_message_thread_id,
+                "limit":PAGE
+            }),
+        );
+        self.topics_loading = Some(tag);
+        self.dirty = true;
+    }
+
+    fn parse_topic(raw: &Value) -> Option<ForumTopic> {
+        let info = &raw["info"];
+        let thread_id = number(&info["message_thread_id"]);
+        if thread_id == 0 {
+            return None;
+        }
+        let last_msg = &raw["last_message"];
+        Some(ForumTopic {
+            thread_id,
+            name: string(&info["name"]).into(),
+            unread: number(&raw["unread_count"]).max(0) as u32,
+            pinned: raw["is_pinned"] == true,
+            closed: info["is_closed"] == true,
+            is_general: info["is_general"] == true,
+            preview: if number(&last_msg["id"]) != 0 {
+                preview(&last_msg["content"])
+            } else {
+                Arc::default()
+            },
+            last_date: number(&last_msg["date"]),
+        })
+    }
+
+    fn load(&mut self, chat: i64, before: i64) {
+        let request = if let Some(thread_id) = self.active_topic {
+            json!({
+                "@type":"getMessageThreadHistory",
+                "chat_id":chat,
+                "message_thread_id":thread_id,
+                "from_message_id":before,
+                "offset":0,
+                "limit":PAGE
+            })
+        } else {
             json!({
                 "@type":"getChatHistory","chat_id":chat,"from_message_id":before,
                 "offset":0,"limit":PAGE,"only_local":false
-            }),
-        );
+            })
+        };
+        let tag = self.queue("history", request);
         if before == 0 {
             self.messages.clear();
             self.detached = false;
@@ -240,15 +327,22 @@ impl Engine {
     }
 
     fn send(&mut self, chat: i64, content: Value) {
+        if let Some(tid) = self.active_topic
+            && self.topics.get(&tid).is_some_and(|t| t.closed)
+        {
+            self.warn("This topic is closed.");
+            return;
+        }
         if self.detached {
             self.load(chat, 0);
         }
-        self.queue(
-            "send",
-            json!({
-                "@type":"sendMessage","chat_id":chat,"input_message_content":content
-            }),
-        );
+        let mut req = json!({
+            "@type":"sendMessage","chat_id":chat,"input_message_content":content
+        });
+        if let Some(tid) = self.active_topic {
+            req["message_thread_id"] = Value::from(tid);
+        }
+        self.queue("send", req);
     }
 
     fn target(&self, chat: i64) -> Option<&Conversation> {
@@ -272,10 +366,41 @@ impl Engine {
                 if self.chats.get(&chat).is_some_and(|c| c.order > 0)
                     && self.active != Some(chat) =>
             {
+                let is_forum = self.chats.get(&chat).is_some_and(|c| c.row.is_forum);
                 self.close();
                 self.active = Some(chat);
                 self.queue("open", json!({"@type":"openChat","chat_id":chat}));
+                if is_forum {
+                    self.load_topics(chat, false);
+                } else {
+                    self.load(chat, 0);
+                }
+            }
+            Request::OpenTopic { chat, thread_id } if self.active == Some(chat) => {
+                self.active_topic = Some(thread_id);
+                self.viewing_all_messages = false;
                 self.load(chat, 0);
+            }
+            Request::CloseTopic(chat) if self.active == Some(chat) => {
+                self.active_topic = None;
+                self.viewing_all_messages = false;
+                self.messages.clear();
+                self.history = None;
+                self.older = false;
+                self.detached = false;
+                self.dirty = true;
+            }
+            Request::OpenAllMessages(chat) if self.active == Some(chat) => {
+                self.active_topic = None;
+                self.viewing_all_messages = true;
+                self.load(chat, 0);
+            }
+            Request::MoreTopics(chat)
+                if self.active == Some(chat)
+                    && self.more_topics
+                    && self.topics_loading.is_none() =>
+            {
+                self.load_topics(chat, true);
             }
             Request::Close => self.close(),
             Request::Older(chat)
@@ -395,9 +520,13 @@ impl Engine {
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) =>
             {
                 self.typed = Some(Instant::now());
-                self.queue("typing", json!({
+                let mut req = json!({
                     "@type":"sendChatAction","chat_id":chat,"action":{"@type":"chatActionTyping"}
-                }));
+                });
+                if let Some(tid) = self.active_topic {
+                    req["message_thread_id"] = Value::from(tid);
+                }
+                self.queue("typing", req);
             }
             Request::Read { chat, ids } if self.target(chat).is_some() => {
                 let mut visible = Vec::new();
@@ -442,25 +571,52 @@ impl Engine {
 
     fn add_chat(&mut self, v: &Value) {
         let id = number(&v["id"]);
-        let ty = &v["type"];
-        let private = match kind(ty) {
-            "chatTypePrivate" => true,
-            "chatTypeBasicGroup" => false,
-            "chatTypeSupergroup" if ty["is_channel"] == false => false,
-            _ => return,
-        };
         if id == 0 {
             return;
         }
+        let ty = &v["type"];
+        let mut supergroup_id = 0;
+        let mut basic_group_id = 0;
+        let mut member_count = 0u32;
+        let mut is_forum = false;
+        let chat_kind = match kind(ty) {
+            "chatTypePrivate" => ChatKind::Private,
+            "chatTypeBasicGroup" => {
+                basic_group_id = number(&ty["basic_group_id"]);
+                member_count = self.basic_groups.get(&basic_group_id).copied().unwrap_or(0);
+                ChatKind::Group
+            }
+            "chatTypeSupergroup" => {
+                supergroup_id = number(&ty["supergroup_id"]);
+                let sg = self.supergroups.get(&supergroup_id).copied();
+                member_count = sg.map_or(0, |m| m.member_count);
+                let is_channel = ty["is_channel"] == true || sg.is_some_and(|m| m.is_channel);
+                if is_channel {
+                    ChatKind::Channel
+                } else {
+                    is_forum = v["view_as_topics"] == true || sg.is_some_and(|m| m.is_forum);
+                    if is_forum {
+                        ChatKind::Forum
+                    } else {
+                        ChatKind::Group
+                    }
+                }
+            }
+            _ => return,
+        };
         let mut c = Conversation {
             row: Chat {
                 id,
                 title: string(&v["title"]).into(),
+                kind: chat_kind,
+                member_count,
+                is_forum,
                 unread: number(&v["unread_count"]).max(0) as u32,
                 ..Default::default()
             },
             last_read_outbox_id: number(&v["last_read_outbox_message_id"]),
-            private,
+            supergroup_id,
+            basic_group_id,
             protected: v["has_protected_content"] == true,
             ..Default::default()
         };
@@ -515,6 +671,15 @@ impl Engine {
             "updateChatAction" => {
                 c.row.typing = kind(&v["action"]) == "chatActionTyping";
                 c.typing_since = c.row.typing.then(Instant::now);
+            }
+            "updateChatViewAsTopics" if c.row.kind != ChatKind::Channel => {
+                let is_forum = v["view_as_topics"] == true;
+                c.row.is_forum = is_forum;
+                c.row.kind = if is_forum {
+                    ChatKind::Forum
+                } else {
+                    ChatKind::Group
+                };
             }
             _ => return,
         }
@@ -593,6 +758,11 @@ impl Engine {
         if self.active != Some(chat) || (self.detached && !self.messages.contains_key(&id)) {
             return;
         }
+        if let Some(tid) = self.active_topic
+            && number(&v["message_thread_id"]) != tid
+        {
+            return;
+        }
         if old == 0 && self.messages.contains_key(&id) {
             return;
         }
@@ -622,6 +792,9 @@ impl Engine {
                 || self.active != Some(number(&raw["chat_id"]))
                 || (h.before != 0 && id >= h.before)
                 || !raw["scheduling_state"].is_null()
+                || self
+                    .active_topic
+                    .is_some_and(|tid| number(&raw["message_thread_id"]) != tid)
             {
                 continue;
             }
@@ -658,6 +831,26 @@ impl Engine {
                 } else {
                     self.warn("Could not load more chats. Try again.");
                 }
+            }
+            self.dirty = true;
+        } else if self.topics_loading.as_deref() == Some(tag) {
+            self.topics_loading = None;
+            if kind(v) == "forumTopics" {
+                let items = list(&v["topics"]);
+                for raw in items {
+                    if let Some(topic) = Self::parse_topic(raw) {
+                        self.topics.insert(topic.thread_id, topic);
+                    }
+                }
+                let next_date = number(&v["next_offset_date"]);
+                let next_msg = number(&v["next_offset_message_id"]);
+                let next_tid = number(&v["next_offset_message_thread_id"]);
+                self.topics_offset = (next_date, next_msg, next_tid);
+                self.more_topics =
+                    !items.is_empty() && (next_date != 0 || next_msg != 0 || next_tid != 0);
+            } else if kind(v) == "error" {
+                self.more_topics = false;
+                self.warn("Could not load topics. Try again.");
             }
             self.dirty = true;
         } else if self.history.as_ref().is_some_and(|h| h.tag == tag) {
@@ -707,6 +900,105 @@ impl Engine {
         }
         match kind(v) {
             "updateNewChat" => self.add_chat(&v["chat"]),
+            "updateSupergroup" => {
+                let sg = &v["supergroup"];
+                let sg_id = number(&sg["id"]);
+                if sg_id == 0 {
+                    return;
+                }
+                let is_channel = sg["is_channel"] == true;
+                let is_forum = sg["is_forum"] == true && !is_channel;
+                let member_count = number(&sg["member_count"]).max(0) as u32;
+                self.supergroups.insert(
+                    sg_id,
+                    SupergroupMeta {
+                        is_channel,
+                        is_forum,
+                        member_count,
+                    },
+                );
+                let mut open_topics_for = None;
+                for c in self.chats.values_mut() {
+                    if c.supergroup_id == sg_id {
+                        let was_forum = c.row.is_forum;
+                        c.row.member_count = member_count;
+                        c.row.is_forum = is_forum;
+                        c.row.kind = if is_channel {
+                            ChatKind::Channel
+                        } else if is_forum {
+                            ChatKind::Forum
+                        } else {
+                            ChatKind::Group
+                        };
+                        if !was_forum
+                            && is_forum
+                            && self.active == Some(c.row.id)
+                            && self.active_topic.is_none()
+                            && !self.viewing_all_messages
+                        {
+                            open_topics_for = Some(c.row.id);
+                        }
+                        self.dirty = true;
+                    }
+                }
+                if let Some(chat_id) = open_topics_for {
+                    self.load_topics(chat_id, false);
+                }
+            }
+            "updateBasicGroup" => {
+                let bg = &v["basic_group"];
+                let bg_id = number(&bg["id"]);
+                if bg_id == 0 {
+                    return;
+                }
+                let member_count = number(&bg["member_count"]).max(0) as u32;
+                self.basic_groups.insert(bg_id, member_count);
+                for c in self.chats.values_mut() {
+                    if c.basic_group_id == bg_id {
+                        c.row.member_count = member_count;
+                        self.dirty = true;
+                    }
+                }
+            }
+            "updateForumTopicInfo" => {
+                if self.active == Some(number(&v["chat_id"])) {
+                    let info = &v["info"];
+                    let tid = number(&info["message_thread_id"]);
+                    if tid != 0 {
+                        let entry = self.topics.entry(tid).or_insert_with(|| ForumTopic {
+                            thread_id: tid,
+                            ..Default::default()
+                        });
+                        entry.name = string(&info["name"]).into();
+                        entry.closed = info["is_closed"] == true;
+                        entry.is_general = info["is_general"] == true;
+                        self.dirty = true;
+                    }
+                }
+            }
+            "updateForumTopic" => {
+                if self.active == Some(number(&v["chat_id"])) {
+                    let tid = number(&v["message_thread_id"]);
+                    if tid != 0 {
+                        let entry = self.topics.entry(tid).or_insert_with(|| ForumTopic {
+                            thread_id: tid,
+                            ..Default::default()
+                        });
+                        if !v["is_pinned"].is_null() {
+                            entry.pinned = v["is_pinned"] == true;
+                        }
+                        if !v["unread_count"].is_null() {
+                            entry.unread = number(&v["unread_count"]).max(0) as u32;
+                        }
+                        if !v["last_read_inbox_message_id"].is_null()
+                            && number(&v["unread_count"]) == 0
+                        {
+                            entry.unread = 0;
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
             "updateUser" => {
                 let u = &v["user"];
                 let id = number(&u["id"]);
@@ -744,6 +1036,7 @@ impl Engine {
                 match kind(&v["scope"]) {
                     "notificationSettingsScopePrivateChats" => self.muted_private = mute,
                     "notificationSettingsScopeGroupChats" => self.muted_groups = mute,
+                    "notificationSettingsScopeChannelChats" => self.muted_channels = mute,
                     _ => {}
                 }
                 self.dirty = true;
@@ -753,11 +1046,11 @@ impl Engine {
                     self.active != Some(id)
                         && self.chats.get(&id).is_some_and(|c| {
                             c.order > 0
-                                && !c.muted.unwrap_or(if c.private {
-                                    self.muted_private
-                                } else {
-                                    self.muted_groups
-                                })
+                                && !c.is_muted(
+                                    self.muted_private,
+                                    self.muted_groups,
+                                    self.muted_channels,
+                                )
                         })
                 });
                 if let Some(note) = note {
@@ -817,7 +1110,9 @@ impl Engine {
                         .or_else(|| {
                             self.chats
                                 .get(&self.active?)
-                                .filter(|c| c.private)
+                                .filter(|c| {
+                                    matches!(c.row.kind, ChatKind::Private | ChatKind::Channel)
+                                })
                                 .map(|c| c.row.title.clone())
                         })
                         .unwrap_or_else(|| "Unknown sender".into())
@@ -825,6 +1120,8 @@ impl Engine {
                 m
             })
             .collect();
+        let mut topics: Vec<ForumTopic> = self.topics.values().cloned().collect();
+        topics.sort_unstable_by_key(|t| std::cmp::Reverse((t.pinned, t.last_date, t.thread_id)));
         self.dirty = false;
         self.published = Some(Instant::now());
         Some(Snapshot {
@@ -832,15 +1129,17 @@ impl Engine {
                 .into_iter()
                 .map(|c| {
                     let mut row = c.row.clone();
-                    row.muted = c.muted.unwrap_or(if c.private {
-                        self.muted_private
-                    } else {
-                        self.muted_groups
-                    });
+                    row.muted =
+                        c.is_muted(self.muted_private, self.muted_groups, self.muted_channels);
                     row
                 })
                 .collect(),
             active: self.active,
+            active_topic: self.active_topic,
+            viewing_all_messages: self.viewing_all_messages,
+            topics,
+            loading_topics: self.topics_loading.is_some(),
+            more_topics: self.more_topics,
             messages,
             loading_chats: self.loading.is_some(),
             loading_history: self.history.is_some(),

@@ -7,8 +7,9 @@ mod login;
 mod probe;
 
 use rune::{
-    AppSpec, Color, Cx, El, Key, KeyEvent, LiveRegion, Pixels, ScrollAnchor, ScrollSpec, TextEdit,
-    TextStyle, Tx, auto_grow, col, row, text, text_input,
+    AppSpec, Color, Cx, El, Key, KeyEvent, Link, LinkPaint, LiveRegion, Pixels, PopupItem,
+    PopupMenu, ScrollAnchor, ScrollSpec, Span, TextEdit, TextStyle, Tx, auto_grow, col, rich, row,
+    text, text_input,
 };
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -491,6 +492,9 @@ struct State {
     draft: TextEdit,
     sent: HashMap<usize, Vec<SentMessage>>,
     drafts: HashMap<usize, TextEdit>,
+    active_demo_topic: Option<usize>,
+    demo_viewing_all: bool,
+    demo_topic_drafts: HashMap<usize, TextEdit>,
 }
 
 impl Default for State {
@@ -553,8 +557,70 @@ impl Default for State {
             draft: TextEdit::default(),
             sent: HashMap::new(),
             drafts: HashMap::new(),
+            active_demo_topic: None,
+            demo_viewing_all: false,
+            demo_topic_drafts: HashMap::new(),
         }
     }
+}
+
+const DEMO_COMMUNITY_CHAT: usize = 3;
+const DEMO_CHANNEL_CHAT: usize = 4;
+
+struct DemoTopic {
+    id: usize,
+    name: &'static str,
+    preview: &'static str,
+    unread: u32,
+    is_general: bool,
+    closed: bool,
+}
+
+const DEMO_TOPICS: [DemoTopic; 3] = [
+    DemoTopic {
+        id: 1,
+        name: "General",
+        preview: "Welcome to TeleRush Community.",
+        unread: 2,
+        is_general: true,
+        closed: false,
+    },
+    DemoTopic {
+        id: 2,
+        name: "Design",
+        preview: "Typography and contrast notes.",
+        unread: 1,
+        is_general: false,
+        closed: false,
+    },
+    DemoTopic {
+        id: 3,
+        name: "Announcements",
+        preview: "Community rules (read-only).",
+        unread: 0,
+        is_general: false,
+        closed: true,
+    },
+];
+
+fn demo_topic_key(topic_id: usize) -> String {
+    format!("demo-topic-{topic_id}")
+}
+
+fn demo_chat_kind_label(chat: usize) -> Option<&'static str> {
+    match chat {
+        DEMO_COMMUNITY_CHAT => Some("Community"),
+        DEMO_CHANNEL_CHAT => Some("Channel"),
+        _ => None,
+    }
+}
+
+fn demo_is_community(chat: usize) -> bool {
+    chat == DEMO_COMMUNITY_CHAT
+}
+
+fn demo_is_channel(chat: usize) -> bool {
+    chat == DEMO_CHANNEL_CHAT
 }
 
 fn chat_key(chat: usize) -> String {
@@ -574,7 +640,11 @@ fn is_outgoing(index: usize) -> bool {
 }
 
 fn chat_title_for(s: &State, chat: usize) -> String {
-    if chat >= CHAT_COUNT {
+    if chat == DEMO_COMMUNITY_CHAT {
+        "TeleRush Community".to_owned()
+    } else if chat == DEMO_CHANNEL_CHAT {
+        "TeleRush Updates".to_owned()
+    } else if chat >= CHAT_COUNT {
         s.custom_titles
             .get(&chat)
             .cloned()
@@ -809,10 +879,20 @@ impl State {
         }
         if let Some(old) = self.selected {
             let draft = std::mem::take(&mut self.draft);
-            if !draft.text.is_empty() {
+            if old == DEMO_COMMUNITY_CHAT
+                && let Some(tid) = self.active_demo_topic
+            {
+                if !draft.text.is_empty() {
+                    self.demo_topic_drafts.insert(tid, draft);
+                } else {
+                    self.demo_topic_drafts.remove(&tid);
+                }
+            } else if !draft.text.is_empty() {
                 self.drafts.insert(old, draft);
             }
         }
+        self.active_demo_topic = None;
+        self.demo_viewing_all = false;
         self.appearance_open = false;
         self.settings_open = false;
         self.settings_status = None;
@@ -853,10 +933,151 @@ impl State {
         }
     }
 
+    fn open_demo_topic(&mut self, tid: usize, tx: &mut Tx) {
+        if let Some(prev) = self.active_demo_topic {
+            let draft = std::mem::take(&mut self.draft);
+            if !draft.text.is_empty() {
+                self.demo_topic_drafts.insert(prev, draft);
+            } else {
+                self.demo_topic_drafts.remove(&prev);
+            }
+        } else {
+            let draft = std::mem::take(&mut self.draft);
+            if !draft.text.is_empty() {
+                self.drafts.insert(DEMO_COMMUNITY_CHAT, draft);
+            }
+        }
+        self.active_demo_topic = Some(tid);
+        self.demo_viewing_all = false;
+        self.draft = self.demo_topic_drafts.remove(&tid).unwrap_or_default();
+        self.composer_error = None;
+        tx.focus_when_shown(field_key(DEMO_COMMUNITY_CHAT), true);
+    }
+
+    fn close_demo_topic(&mut self, tx: &mut Tx) {
+        let prev = self.active_demo_topic;
+        if let Some(tid) = prev {
+            let draft = std::mem::take(&mut self.draft);
+            if !draft.text.is_empty() {
+                self.demo_topic_drafts.insert(tid, draft);
+            } else {
+                self.demo_topic_drafts.remove(&tid);
+            }
+        }
+        self.active_demo_topic = None;
+        self.demo_viewing_all = false;
+        self.draft = self.drafts.remove(&DEMO_COMMUNITY_CHAT).unwrap_or_default();
+        self.composer_error = None;
+        if let Some(tid) = prev {
+            tx.focus_when_shown(demo_topic_key(tid), true);
+        }
+    }
+
+    fn open_chat_context_menu(&mut self, chat: usize, anchor: rune::PointerPress, tx: &mut Tx) {
+        let is_community = demo_is_community(chat);
+        let is_pinned = self.pinned.contains(&chat);
+        let is_muted = self.muted.contains(&chat);
+        let is_unread = self.message_count_unread(chat) > 0;
+        let is_archived = self.archived.contains(&chat);
+        let has_any_draft = has_draft(self, chat)
+            || (chat == DEMO_COMMUNITY_CHAT && !self.demo_topic_drafts.is_empty());
+        let mut menu = PopupMenu::new()
+            .item(PopupItem::new(
+                "open",
+                if is_community {
+                    "Open community"
+                } else {
+                    "Open chat"
+                },
+            ))
+            .item(PopupItem::new(
+                "pin",
+                if is_pinned { "Unpin" } else { "Pin" },
+            ))
+            .item(PopupItem::new(
+                "mute",
+                if is_muted { "Unmute" } else { "Mute" },
+            ))
+            .item(PopupItem::new(
+                "read",
+                if is_unread {
+                    "Mark as read"
+                } else {
+                    "Mark as unread"
+                },
+            ))
+            .item(PopupItem::new(
+                "archive",
+                if is_archived { "Unarchive" } else { "Archive" },
+            ))
+            .item(PopupItem::new("info", "Chat info"))
+            .separator();
+        if has_any_draft {
+            menu = menu.item(PopupItem::new("clear-draft", "Clear draft"));
+        }
+        menu = menu.item(PopupItem::new("copy-title", "Copy name"));
+        tx.popup_menu(menu, anchor, move |s: &mut State, picked, tx| {
+            let Some(action) = picked else {
+                return;
+            };
+            match action {
+                "open" => s.select_chat(Some(chat), tx),
+                "pin" => {
+                    if !s.pinned.remove(&chat) {
+                        s.pinned.insert(chat);
+                        tx.scroll_into_view(chat_key(chat));
+                    }
+                }
+                "mute" => {
+                    if !s.muted.remove(&chat) {
+                        s.muted.insert(chat);
+                    }
+                }
+                "read" => {
+                    if !s.read_chats.remove(&chat) {
+                        s.read_chats.insert(chat);
+                    }
+                }
+                "archive" => {
+                    if !s.archived.remove(&chat) {
+                        s.archived.insert(chat);
+                    }
+                }
+                "info" => {
+                    if s.selected != Some(chat) {
+                        s.select_chat(Some(chat), tx);
+                    }
+                    s.info_open = true;
+                }
+                "clear-draft" => {
+                    if s.selected == Some(chat) {
+                        s.draft = TextEdit::default();
+                    }
+                    s.drafts.remove(&chat);
+                    if chat == DEMO_COMMUNITY_CHAT {
+                        s.demo_topic_drafts.clear();
+                    }
+                }
+                "copy-title" => tx.copy(chat_title_for(s, chat)),
+                _ => {}
+            }
+        });
+    }
+
     fn send(&mut self, tx: &mut Tx) {
         let Some(chat) = self.selected else {
             return;
         };
+        if demo_is_channel(chat) {
+            return;
+        }
+        if demo_is_community(chat)
+            && self
+                .active_demo_topic
+                .is_some_and(|tid| DEMO_TOPICS.iter().any(|t| t.id == tid && t.closed))
+        {
+            return;
+        }
         if self.draft.is_composing()
             || (self.draft.text.trim().is_empty() && self.pending_attachment.is_none())
         {
@@ -1169,7 +1390,21 @@ impl State {
 
     fn refresh_diagnostics(&mut self) {
         #[cfg(not(test))]
-        self.diagnostics.refresh();
+        if let Some(handle) = self.app_handle.clone() {
+            let pid = self.diagnostics.pid();
+            let need_ram = !self.diagnostics.sys_loaded();
+            let last_fp = self.diagnostics.latest().and_then(|s| s.footprint_bytes);
+            std::thread::spawn(move || {
+                let res = diagnostics::probe_staggered(pid, true, true, need_ram, last_fp);
+                handle.update(move |s, _| {
+                    if s.diagnostics_open {
+                        s.diagnostics.apply_probe(res);
+                    }
+                });
+            });
+        } else {
+            self.diagnostics.refresh();
+        }
         self.diagnostics_status = Some("Refreshed");
     }
 
@@ -1432,6 +1667,7 @@ impl Style {
         col().w(1.0).h_full().fill(Color::srgb(self.divider))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn icon_button(
         self,
         key: &'static str,
@@ -1733,6 +1969,9 @@ impl Style {
                 }
             })
             .on_press(move |s: &mut State, tx: &mut Tx| s.select_chat(Some(chat), tx))
+            .on_secondary_press(move |s: &mut State, p, tx: &mut Tx| {
+                s.open_chat_context_menu(chat, p, tx);
+            })
             .child(accent_bar)
             .child(badge)
             .child(col().grow(1.0).shrink().gap(2.0).child(line1).child(line2))
@@ -1827,14 +2066,10 @@ impl Style {
                 }
                 true
             }
-            Key::Escape => {
-                if !s.search.text.is_empty() {
-                    s.search = TextEdit::default();
-                    tx.focus("search-chats", true);
-                    true
-                } else {
-                    false
-                }
+            Key::Escape if !s.search.text.is_empty() => {
+                s.search = TextEdit::default();
+                tx.focus("search-chats", true);
+                true
             }
             _ => false,
         })
@@ -1891,10 +2126,11 @@ impl Style {
                     n += 1;
                 }
             }
-            if let Some(sel) = s.selected {
-                if sel < CHAT_COUNT && !s.draft.text.trim().is_empty() {
-                    n += 1;
-                }
+            if let Some(sel) = s.selected
+                && sel < CHAT_COUNT
+                && !s.draft.text.trim().is_empty()
+            {
+                n += 1;
             }
             n
         };
@@ -3075,7 +3311,7 @@ impl Style {
                 .msg_text(t, self.ink)
                 .key("body")
                 .shrink()
-                .wrap()
+                .wrap_anywhere()
                 .selectable(true)
                 .selection_color(sel);
         }
@@ -3086,6 +3322,7 @@ impl Style {
                     container = container.child(
                         col()
                             .key(format!("code-block-{index}-{bi}"))
+                            .shrink()
                             .px(10.0)
                             .py(8.0)
                             .radius(8.0)
@@ -3094,7 +3331,7 @@ impl Style {
                             .child(
                                 self.mono_text(code, self.ink)
                                     .shrink()
-                                    .wrap()
+                                    .wrap_anywhere()
                                     .selectable(true)
                                     .selection_color(sel),
                             ),
@@ -3102,66 +3339,71 @@ impl Style {
                 }
                 RichBlock::Text(txt) => {
                     let spans = parse_inline_spans(&txt);
-                    let mut line_row = row().gap(4.0).flex_wrap().center_y();
+                    let mut content = String::new();
+                    let mut spans_vec = Vec::new();
+                    let mut links = Vec::new();
                     for (si, span) in spans.into_iter().enumerate() {
                         match span {
-                            InlineSpan::Plain(p) => {
-                                line_row = line_row.child(
-                                    self.msg_text(p, self.ink)
-                                        .shrink()
-                                        .wrap()
-                                        .selectable(true)
-                                        .selection_color(sel),
-                                );
-                            }
+                            InlineSpan::Plain(p) => content.push_str(&p),
                             InlineSpan::Code(c) => {
-                                line_row = line_row.child(
-                                    row()
-                                        .key(format!("inline-code-{index}-{bi}-{si}"))
-                                        .px(4.0)
-                                        .py(1.0)
-                                        .radius(4.0)
-                                        .fill(Color::srgb(self.paper))
-                                        .border(1.0, Color::srgb(self.divider))
-                                        .child(
-                                            self.mono_text(c, self.ink)
-                                                .selectable(true)
-                                                .selection_color(sel),
-                                        ),
+                                let start = content.len();
+                                content.push_str(&c);
+                                let end = content.len();
+                                spans_vec.push(
+                                    Span::new(start, end)
+                                        .mono()
+                                        .size(13.0 * self.scale)
+                                        .bg(Color::srgb(self.paper), 3.0),
                                 );
                             }
                             InlineSpan::Url(url) => {
-                                let link_key = format!("link-{index}-{bi}-{si}");
-                                let link_key_cb = link_key.clone();
-                                let url_cb = url.clone();
-                                line_row = line_row.child(
-                                    row()
-                                        .key(link_key)
-                                        .role("button")
-                                        .label(format!("Open link {url}"))
-                                        .min_h(28.0)
-                                        .focus_ring(2.0, 2.0, Color::srgb(self.teal))
-                                        .focusable(true)
-                                        .tab_always(true)
-                                        .press_on_return()
-                                        .hover(Color::srgb(self.teal).alpha(0.10))
-                                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                                            s.open_link_confirm(
-                                                url_cb.clone(),
-                                                link_key_cb.clone(),
-                                                tx,
-                                            );
-                                        })
-                                        .child(
-                                            self.msg_text(url, self.teal)
-                                                .selectable(true)
-                                                .selection_color(sel),
-                                        ),
+                                let start = content.len();
+                                content.push_str(&url);
+                                let end = content.len();
+                                let link_id = format!("link-{index}-{bi}-{si}");
+                                spans_vec.push(
+                                    Span::new(start, end)
+                                        .color(Color::srgb(self.teal))
+                                        .weight(500.0),
                                 );
+                                links.push((start..end, link_id, url));
                             }
                         }
                     }
-                    container = container.child(line_row);
+                    let mut p = if spans_vec.is_empty() {
+                        text(content)
+                    } else {
+                        rich(content, spans_vec)
+                    }
+                    .font(TextStyle::new(15.0 * self.scale, 400.0).lh(21.0 * self.scale))
+                    .color(Color::srgb(self.ink))
+                    .selectable(true)
+                    .selection_color(sel)
+                    .wrap_anywhere()
+                    .shrink();
+                    if !links.is_empty() {
+                        let mut url_map = Vec::with_capacity(links.len());
+                        for (range, link_id, url) in links {
+                            p = p.link(
+                                Link::new(range, link_id.clone())
+                                    .href(url.clone())
+                                    .label(format!("Open link {url}"))
+                                    .hover(
+                                        LinkPaint::new()
+                                            .underline(Color::srgb(self.teal))
+                                            .bg(Color::srgb(self.teal).alpha(0.10)),
+                                    )
+                                    .focused(LinkPaint::new().ring(Color::srgb(self.teal), 2.0)),
+                            );
+                            url_map.push((link_id, url));
+                        }
+                        p = p.on_link(move |s: &mut State, id, tx| {
+                            if let Some((_, url)) = url_map.iter().find(|(k, _)| k == id) {
+                                s.open_link_confirm(url.clone(), id.to_owned(), tx);
+                            }
+                        });
+                    }
+                    container = container.child(p);
                 }
             }
         }
@@ -3217,6 +3459,12 @@ impl Style {
             )
             .child(self.h_divider());
         let mut status_parts = Vec::new();
+        if let Some(kind_label) = demo_chat_kind_label(chat) {
+            status_parts.push(kind_label.to_owned());
+        }
+        if demo_is_community(chat) {
+            status_parts.push(format!("{} topics", DEMO_TOPICS.len()));
+        }
         if pinned {
             status_parts.push("Pinned".to_owned());
         }
@@ -3473,7 +3721,7 @@ impl Style {
                     .child(
                         self.meta_text(format!("{}: {}", q.sender, q.snippet), self.muted)
                             .shrink()
-                            .wrap()
+                            .wrap_anywhere()
                             .selectable(true)
                             .selection_color(self.selection_fill()),
                     ),
@@ -3537,7 +3785,11 @@ impl Style {
                     .key("msg-meta"),
             ),
         );
-        let mut stack = col().gap(4.0).child(item);
+        let mut stack = col()
+            .gap(4.0)
+            .max_w(MAX_BUBBLE_WIDTH * self.scale)
+            .shrink()
+            .child(item);
         if mine {
             stack = stack.items_end();
         }
@@ -3674,6 +3926,24 @@ impl Style {
     }
 
     fn composer(self, s: &State, chat: usize, conv_width: f32) -> El {
+        let closed_topic = demo_is_community(chat)
+            && s.active_demo_topic
+                .is_some_and(|tid| DEMO_TOPICS.iter().any(|t| t.id == tid && t.closed));
+        if demo_is_channel(chat) || closed_topic {
+            let notice = if closed_topic {
+                "This topic is closed."
+            } else {
+                "Broadcast channel — read only."
+            };
+            return col().key("reply").w_full().child(self.h_divider()).child(
+                row().key("composer").w_full().px(16.0).py(12.0).child(
+                    self.meta_text(notice, self.muted)
+                        .key("read-only")
+                        .shrink()
+                        .wrap_anywhere(),
+                ),
+            );
+        }
         let stacked = conv_width < COMPOSER_STACK_WIDTH * self.scale;
         let draft_chars = s.draft.text.chars().count();
         let placeholder = if s.send_shortcut == SendShortcut::CmdReturnSends {
@@ -3919,6 +4189,133 @@ impl Style {
                         .padding(16.0),
                 )
                 .child(self.meta_text(DEMO_NOTICE, self.muted).key("demo-notice"));
+        };
+        if demo_is_community(chat) && s.active_demo_topic.is_none() && !s.demo_viewing_all {
+            let mut header = row()
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y();
+            if narrow {
+                header = header.child(self.button("Chats", true, false, |s, tx| {
+                    s.select_chat(None, tx);
+                }));
+            }
+            header = header
+                .child(
+                    self.name_text(chat_title_for(s, chat), self.ink)
+                        .key("title")
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(self.button("All messages", true, false, |s, tx| {
+                    s.demo_viewing_all = true;
+                    s.active_demo_topic = None;
+                    tx.focus_when_shown(field_key(DEMO_COMMUNITY_CHAT), true);
+                }));
+            let mut topics_col = col()
+                .key("topics-list")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .px(12.0)
+                .py(8.0)
+                .gap(4.0);
+            for t in &DEMO_TOPICS {
+                let tid = t.id;
+                let mut line1 = row().w_full().gap(6.0).center_y().child(
+                    self.name_text(t.name, self.ink)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                );
+                if t.is_general {
+                    line1 = line1.child(self.small_meta_text("General", self.muted));
+                }
+                if t.closed {
+                    line1 = line1.child(self.small_meta_text("Closed", self.muted));
+                }
+                let mut line2 = row().w_full().gap(6.0).center_y().child(
+                    self.meta_text(t.preview, self.muted)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                );
+                if t.unread > 0 {
+                    line2 = line2.child(
+                        row()
+                            .px(6.0)
+                            .min_h(18.0)
+                            .center()
+                            .radius(9.0)
+                            .fill(Color::srgb(self.teal))
+                            .child(self.small_meta_text(t.unread.to_string(), self.paper)),
+                    );
+                }
+                topics_col = topics_col.child(
+                    col()
+                        .key(demo_topic_key(tid))
+                        .role("button")
+                        .label(format!("Open topic {}", t.name))
+                        .w_full()
+                        .min_h(56.0)
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(2.0)
+                        .radius(8.0)
+                        .fill(Color::srgb(self.side))
+                        .border(1.0, Color::srgb(self.divider))
+                        .focusable(true)
+                        .tab_always(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                        .hover(Color::srgb(self.teal).alpha(0.08))
+                        .on_press(move |s: &mut State, tx: &mut Tx| s.open_demo_topic(tid, tx))
+                        .child(line1)
+                        .child(line2),
+                );
+            }
+            return pane
+                .child(header)
+                .child(
+                    self.meta_text("Community · 3 topics", self.muted)
+                        .key("topics-status")
+                        .px(16.0)
+                        .pb(6.0),
+                )
+                .child(self.h_divider())
+                .child(topics_col);
+        }
+        let pane = if demo_is_community(chat) {
+            let topic_title = s
+                .active_demo_topic
+                .and_then(|tid| DEMO_TOPICS.iter().find(|t| t.id == tid).map(|t| t.name))
+                .unwrap_or("All messages");
+            pane.on_escape(State::close_demo_topic).child(
+                row()
+                    .key("topic-header")
+                    .w_full()
+                    .px(16.0)
+                    .py(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(self.button("Topics", true, false, State::close_demo_topic))
+                    .child(
+                        self.name_text(topic_title, self.teal)
+                            .key("topic-title")
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    ),
+            )
+        } else {
+            pane
         };
         let total = s.total(chat);
         let end = total - s.page * MAX_WINDOW;
@@ -4261,7 +4658,7 @@ impl Style {
                         self.meta_text(format!("Open external link? {url}"), self.ink)
                             .grow(1.0)
                             .shrink()
-                            .wrap()
+                            .wrap_anywhere()
                             .selectable(true)
                             .selection_color(self.selection_fill()),
                     )
@@ -4533,7 +4930,7 @@ mod tests {
                 s.send(tx);
             });
             frame(&mut rt);
-            assert!(rt.state.sent.get(&1).is_none());
+            assert!(!rt.state.sent.contains_key(&1));
 
             // Clear preedit and send once.
             rt.update(|s, tx| {
@@ -4910,7 +5307,7 @@ mod tests {
         key(&mut rt, Key::Text("Hello".into()));
         key(&mut rt, Key::Enter);
         assert_eq!(rt.state.draft.text, "Hello\n");
-        assert!(rt.state.sent.get(&0).is_none());
+        assert!(!rt.state.sent.contains_key(&0));
 
         let mut cmd_enter = KeyEvent::from(Key::Enter);
         cmd_enter.mods.cmd = true;
@@ -5298,6 +5695,27 @@ mod tests {
             ]
         ));
 
+        // Verify rich message bubbles (URL + inline code and code block) stay within bubble bounds.
+        for idx in [HISTORY - 1, HISTORY - 2] {
+            let (bubble, _) = rt
+                .presented(&format!("bubble-{idx}"))
+                .unwrap_or_else(|| panic!("missing bubble-{idx}"));
+            let (body, _) = rt
+                .presented(&format!("bubble-{idx}/body"))
+                .unwrap_or_else(|| panic!("missing body for bubble-{idx}"));
+            assert!(
+                bubble[2] <= MAX_BUBBLE_WIDTH + 0.5,
+                "bubble-{idx} width {} exceeded {MAX_BUBBLE_WIDTH}",
+                bubble[2]
+            );
+            assert!(
+                body[0] + body[2] <= bubble[0] + bubble[2] + 0.5,
+                "bubble-{idx} body right edge {} exceeded bubble right edge {}",
+                body[0] + body[2],
+                bubble[0] + bubble[2]
+            );
+        }
+
         // Open external link confirmation and cancel via Escape.
         rt.click(&format!("link-{}-0-1", HISTORY - 1));
         frame(&mut rt);
@@ -5396,5 +5814,85 @@ mod tests {
         );
         assert!(rt.find("pending-attachment-banner").is_some());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn demo_community_topics_and_readonly_channel() {
+        let mut rt = demo(false, (1000.0, 700.0), false);
+        rt.update(|s, tx| s.select_chat(Some(DEMO_COMMUNITY_CHAT), tx));
+        frame(&mut rt);
+        assert!(rt.find("topics-list").is_some());
+        assert!(rt.find("demo-topic-1").is_some());
+
+        // Open General topic, enter draft, switch back via Escape.
+        rt.click("demo-topic-1");
+        frame(&mut rt);
+        assert!(rt.find("topic-header").is_some());
+        rt.update(|s, _| s.draft.text = "Community draft".into());
+        key(&mut rt, Key::Escape);
+        assert!(rt.find("topics-list").is_some());
+        assert_eq!(rt.state.demo_topic_drafts[&1].text, "Community draft");
+
+        // Closed topic shows read-only notice.
+        rt.click("demo-topic-3");
+        frame(&mut rt);
+        assert!(rt.find("read-only").is_some());
+
+        // Channel shows read-only banner.
+        rt.update(|s, tx| s.select_chat(Some(DEMO_CHANNEL_CHAT), tx));
+        frame(&mut rt);
+        assert!(rt.find("read-only").is_some());
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
+
+    #[test]
+    fn sidebar_chat_right_click_context_menu() {
+        let mut rt = demo(false, (1000.0, 700.0), false);
+        let (x, y) = rt.find("chat-1").expect("missing chat-1");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(rt.popup_menu().is_some(), "menu did not open at ({x}, {y})");
+        rt.resolve_popup(Some("pin")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.pinned.contains(&1));
+
+        rt.settle_all();
+        frame(&mut rt);
+        let (x, y) = rt.find("chat-1").expect("missing chat-1 after pin");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(
+            rt.popup_menu().is_some(),
+            "menu did not open for mute at ({x}, {y})"
+        );
+        rt.resolve_popup(Some("mute")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.muted.contains(&1));
+
+        rt.settle_all();
+        frame(&mut rt);
+        let (x, y) = rt.find("chat-1").expect("missing chat-1 after mute");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(rt.popup_menu().is_some(), "menu did not open for info");
+        rt.resolve_popup(Some("info")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.info_open);
+        assert_eq!(rt.state.selected, Some(1));
+
+        rt.settle_all();
+        frame(&mut rt);
+        let (x, y) = rt.find("chat-1").expect("missing chat-1 after info");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(rt.popup_menu().is_some(), "menu did not open for archive");
+        rt.resolve_popup(Some("archive")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.archived.contains(&1));
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
 }

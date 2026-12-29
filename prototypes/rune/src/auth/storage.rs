@@ -1,8 +1,6 @@
 use super::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use security_framework::passwords::{
-    delete_generic_password, get_generic_password, set_generic_password,
-};
+use security_framework::passwords::{get_generic_password, set_generic_password};
 use serde_json::{Value, json};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
@@ -54,14 +52,6 @@ pub(super) fn read(account: &str) -> Result<Option<Vec<u8>>> {
 
 pub(super) fn write(account: &str, bytes: &[u8]) -> Result<()> {
     set_generic_password(SERVICE, account, bytes).map_err(|_| KEYCHAIN)
-}
-
-pub(super) fn delete(account: &str) -> Result<()> {
-    match delete_generic_password(SERVICE, account) {
-        Ok(()) => Ok(()),
-        Err(e) if e.code() == -25300 => Ok(()), // errSecItemNotFound
-        Err(_) => Err(KEYCHAIN),
-    }
 }
 
 fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {

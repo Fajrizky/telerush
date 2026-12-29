@@ -1,5 +1,8 @@
 use super::*;
-use rune::{LiveRegion, MaintainVisibleContentPosition, ScrollAnchor, auto_grow};
+use rune::{
+    Link, LinkPaint, LiveRegion, MaintainVisibleContentPosition, PopupItem, PopupMenu,
+    ScrollAnchor, Span, auto_grow, rich,
+};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -14,8 +17,8 @@ use std::{
 use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
-    Attachment, Chat, Message, Preview, Request, Snapshot, Transfer, is_safe_download_path,
-    read_text_preview,
+    Attachment, Chat, ChatKind, ForumTopic, Message, Preview, Request, Snapshot, Transfer,
+    is_safe_download_path, read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,6 +112,8 @@ pub(super) struct Inbox {
     viewing_attachment: Option<AttachmentView>,
     narrow: Cell<bool>,
     drafts: HashMap<i64, TextEdit>,
+    topic_drafts: HashMap<(i64, i64), TextEdit>,
+    last_topic: Option<i64>,
     draft: TextEdit,
     choosing: Option<Arc<()>>,
     file: Option<FileChoice>,
@@ -497,6 +502,67 @@ fn chat_key(id: i64) -> String {
 fn message_key(chat: i64, id: i64) -> String {
     format!("msg-{chat}-{id}")
 }
+
+fn messages_version(messages: &[Message]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    messages.len().hash(&mut h);
+    for m in messages {
+        m.id.hash(&mut h);
+        m.sender.as_ref().hash(&mut h);
+        m.outgoing.hash(&mut h);
+        m.text.as_ref().hash(&mut h);
+        m.pending.hash(&mut h);
+        m.failed.hash(&mut h);
+        m.date.hash(&mut h);
+        m.edited.hash(&mut h);
+        m.read.hash(&mut h);
+        match &m.attachment {
+            None => 0u8.hash(&mut h),
+            Some(a) => {
+                1u8.hash(&mut h);
+                a.label.as_ref().hash(&mut h);
+                a.file_name.as_deref().hash(&mut h);
+                a.size.hash(&mut h);
+                std::mem::discriminant(&a.status).hash(&mut h);
+                a.saved_path.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn topic_key(chat: i64, thread_id: i64) -> String {
+    format!("topic-{chat}-{thread_id}")
+}
+
+fn chats_version(inbox: &Inbox, row_indices: &[usize]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    inbox.selected.hash(&mut h);
+    inbox.pinned.len().hash(&mut h);
+    for &idx in row_indices {
+        if let Some(c) = inbox.snapshot.chats.get(idx) {
+            c.id.hash(&mut h);
+            c.title.as_ref().hash(&mut h);
+            c.preview.as_ref().hash(&mut h);
+            c.kind.hash(&mut h);
+            c.is_forum.hash(&mut h);
+            c.member_count.hash(&mut h);
+            c.unread.hash(&mut h);
+            c.typing.hash(&mut h);
+            c.muted.hash(&mut h);
+            c.last_date.hash(&mut h);
+            c.last_outgoing.hash(&mut h);
+            c.last_read.hash(&mut h);
+            inbox.pinned.contains(&c.id).hash(&mut h);
+            inbox.draft_text(c.id).hash(&mut h);
+        }
+    }
+    h.finish()
+}
 fn field_key(id: i64) -> String {
     format!("draft-{id}")
 }
@@ -539,10 +605,19 @@ impl Login {
         }
         if let Some(old) = i.selected {
             let draft = std::mem::take(&mut i.draft);
-            if !draft.text.is_empty() {
+            if let Some(tid) = i.snapshot.active_topic {
+                if !draft.text.is_empty() {
+                    i.topic_drafts.insert((old, tid), draft);
+                } else {
+                    i.topic_drafts.remove(&(old, tid));
+                }
+            } else if !draft.text.is_empty() {
                 i.drafts.insert(old, draft);
+            } else {
+                i.drafts.remove(&old);
             }
         }
+        i.last_topic = None;
         i.selected = id;
         i.account_open = false;
         i.settings_open = false;
@@ -583,6 +658,158 @@ impl Login {
             }
             self.request(Request::Close);
         }
+    }
+
+    fn save_current_draft(i: &mut Inbox, chat: i64) {
+        let draft = std::mem::take(&mut i.draft);
+        if let Some(tid) = i.snapshot.active_topic {
+            if !draft.text.is_empty() {
+                i.topic_drafts.insert((chat, tid), draft);
+            } else {
+                i.topic_drafts.remove(&(chat, tid));
+            }
+        } else if !draft.text.is_empty() {
+            i.drafts.insert(chat, draft);
+        } else {
+            i.drafts.remove(&chat);
+        }
+    }
+
+    fn open_topic(&mut self, chat: i64, thread_id: i64, tx: &mut Tx) {
+        let Step::Ready(i) = &mut self.step else {
+            return;
+        };
+        if i.selected != Some(chat) {
+            return;
+        }
+        Self::save_current_draft(i, chat);
+        i.last_topic = Some(thread_id);
+        i.draft = i
+            .topic_drafts
+            .remove(&(chat, thread_id))
+            .unwrap_or_default();
+        i.snapshot.active_topic = Some(thread_id);
+        i.snapshot.viewing_all_messages = false;
+        i.selected_message = None;
+        i.editing_message = None;
+        i.deleting_message = None;
+        i.find_open = false;
+        i.find = TextEdit::default();
+        i.find_active = 0;
+        i.confirm_url = None;
+        i.error = None;
+        tx.focus_when_shown(field_key(chat), true);
+        self.request(Request::OpenTopic { chat, thread_id });
+    }
+
+    fn open_chat_context_menu(&mut self, id: i64, anchor: rune::PointerPress, tx: &mut Tx) {
+        let Some(i) = self.inbox() else {
+            return;
+        };
+        let Some(c) = i.snapshot.chats.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let is_forum = c.is_forum;
+        let is_pinned = i.pinned.contains(&id);
+        let has_draft = i.has_draft(id);
+        let title = plain_name(&c.title);
+        let mut menu = PopupMenu::new()
+            .item(PopupItem::new(
+                "open",
+                if is_forum {
+                    "Open community"
+                } else {
+                    "Open chat"
+                },
+            ))
+            .item(PopupItem::new(
+                "pin",
+                if is_pinned { "Unpin" } else { "Pin" },
+            ))
+            .item(PopupItem::new("info", "Chat info"))
+            .separator();
+        if has_draft {
+            menu = menu.item(PopupItem::new("clear-draft", "Clear draft"));
+        }
+        menu = menu.item(PopupItem::new("copy-title", "Copy name"));
+        tx.popup_menu(menu, anchor, move |s: &mut Login, picked, tx| {
+            let Some(action) = picked else {
+                return;
+            };
+            match action {
+                "open" => s.select(Some(id), tx),
+                "pin" => {
+                    if let Step::Ready(i) = &mut s.step
+                        && !i.pinned.remove(&id)
+                    {
+                        i.pinned.insert(id);
+                        tx.scroll_into_view(chat_key(id));
+                    }
+                }
+                "info" => {
+                    if s.inbox().is_some_and(|i| i.selected != Some(id)) {
+                        s.select(Some(id), tx);
+                    }
+                    if let Step::Ready(i) = &mut s.step {
+                        i.info_open = true;
+                    }
+                }
+                "clear-draft" => {
+                    if let Step::Ready(i) = &mut s.step {
+                        if i.selected == Some(id) {
+                            i.draft = TextEdit::default();
+                        }
+                        i.drafts.remove(&id);
+                        i.topic_drafts.retain(|(cid, _), _| *cid != id);
+                    }
+                }
+                "copy-title" => tx.copy(title.clone()),
+                _ => {}
+            }
+        });
+    }
+
+    fn close_topic(&mut self, chat: i64, tx: &mut Tx) {
+        let Step::Ready(i) = &mut self.step else {
+            return;
+        };
+        if i.selected != Some(chat) {
+            return;
+        }
+        Self::save_current_draft(i, chat);
+        let prev = i.snapshot.active_topic.or(i.last_topic);
+        i.draft = i.drafts.remove(&chat).unwrap_or_default();
+        i.snapshot.active_topic = None;
+        i.snapshot.viewing_all_messages = false;
+        i.selected_message = None;
+        i.editing_message = None;
+        i.deleting_message = None;
+        i.find_open = false;
+        i.find = TextEdit::default();
+        i.find_active = 0;
+        i.confirm_url = None;
+        i.error = None;
+        if let Some(tid) = prev {
+            tx.focus_when_shown(topic_key(chat, tid), true);
+        }
+        self.request(Request::CloseTopic(chat));
+    }
+
+    fn open_all_messages(&mut self, chat: i64, tx: &mut Tx) {
+        let Step::Ready(i) = &mut self.step else {
+            return;
+        };
+        if i.selected != Some(chat) {
+            return;
+        }
+        Self::save_current_draft(i, chat);
+        i.draft = i.drafts.remove(&chat).unwrap_or_default();
+        i.snapshot.active_topic = None;
+        i.snapshot.viewing_all_messages = true;
+        i.selected_message = None;
+        i.error = None;
+        tx.focus_when_shown(field_key(chat), true);
+        self.request(Request::OpenAllMessages(chat));
     }
 
     fn submit_message(&mut self, chat: i64, tx: &mut Tx) {
@@ -853,28 +1080,60 @@ impl Login {
         }
     }
 
+    fn spawn_diagnostics_refresh(&self) {
+        #[cfg(not(test))]
+        {
+            let Some(handle) = self.picker.clone() else {
+                return;
+            };
+            let Step::Ready(i) = &self.step else {
+                return;
+            };
+            let pid = i.diagnostics.pid();
+            let need_ram = !i.diagnostics.sys_loaded();
+            let last_fp = i.diagnostics.latest().and_then(|s| s.footprint_bytes);
+            std::thread::spawn(move || {
+                let res = diagnostics::probe_staggered(pid, true, true, need_ram, last_fp);
+                handle.update(move |s, _| {
+                    if let Step::Ready(i) = &mut s.step
+                        && i.diagnostics_open
+                    {
+                        i.diagnostics.apply_probe(res);
+                    }
+                });
+            });
+        }
+    }
+
     pub(super) fn toggle_diagnostics(&mut self, tx: &mut Tx) {
-        let opened = if let Step::Ready(i) = &mut self.step {
+        let (opened, paused) = if let Step::Ready(i) = &mut self.step {
             i.diagnostics_open = !i.diagnostics_open;
             if i.diagnostics_open {
                 i.settings_open = false;
                 i.viewing_attachment = None;
                 i.account_open = false;
-                i.diagnostics.refresh();
-                i.diagnostics_status = Some("Diagnostics updated.");
+                i.diagnostics_status = Some(if i.diagnostics_paused {
+                    "Live updates paused."
+                } else {
+                    "Diagnostics updated."
+                });
                 tx.focus_when_shown("Close diagnostics", true);
-                true
+                (true, i.diagnostics_paused)
             } else {
                 i.diagnostics_status = None;
                 i.stop_diagnostics_poller();
                 tx.focus_when_shown("Diagnostics", true);
-                false
+                (false, false)
             }
         } else {
             return;
         };
         if opened {
-            self.start_diagnostics_poller();
+            if paused {
+                self.spawn_diagnostics_refresh();
+            } else {
+                self.start_diagnostics_poller();
+            }
         }
     }
 
@@ -908,9 +1167,9 @@ impl Login {
 
     fn refresh_diagnostics(&mut self) {
         if let Step::Ready(i) = &mut self.step {
-            i.diagnostics.refresh();
             i.diagnostics_status = Some("Diagnostics updated.");
         }
+        self.spawn_diagnostics_refresh();
     }
 
     fn open_viewer(&mut self, chat: i64, message_id: i64, tx: &mut Tx) {
@@ -2654,6 +2913,313 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn bubbles_wrap_long_text_and_inline_links_within_max_width() {
+        for (width, height) in [(1000.0, 700.0), (480.0, 640.0)] {
+            let (mut rt, _rx) = ready(false, (width, height));
+            rt.click("chat-1");
+            event(&mut rt, Some(1));
+            rt.update(|s, _| {
+                let Step::Ready(i) = &mut s.step else {
+                    panic!("expected ready inbox");
+                };
+                i.snapshot.messages = vec![
+                    Message {
+                        id: 101,
+                        sender: "Test participant".into(),
+                        outgoing: false,
+                        text: "Agent butuh public key dari hub. Konfigurasi di /etc/beszel-agent.conf (EnvironmentFile). Isi file tersebut perlu KEY atau KEY_FILE + HUB_URL (jika hub remote).".into(),
+                        pending: false,
+                        failed: false,
+                        attachment: None,
+                        date: 0,
+                        edited: false,
+                        read: false,
+                    },
+                    Message {
+                        id: 102,
+                        sender: "Test participant".into(),
+                        outgoing: false,
+                        text: "• Hub URL (misal http://hub-ip:8090)\nhttps://example.invalid/"
+                            .to_owned()
+                            .chars()
+                            .chain("very-long-segment-".repeat(8).chars())
+                            .collect::<String>()
+                            .into(),
+                        pending: false,
+                        failed: false,
+                        attachment: None,
+                        date: 0,
+                        edited: false,
+                        read: false,
+                    },
+                    Message {
+                        id: 103,
+                        sender: "You".into(),
+                        outgoing: true,
+                        text: "Hi".into(),
+                        pending: false,
+                        failed: false,
+                        attachment: None,
+                        date: 0,
+                        edited: false,
+                        read: true,
+                    },
+                ];
+            });
+            frame(&mut rt);
+
+            let max_expected = if width >= 720.0 { 560.0 + 0.5 } else { width };
+            for id in [101, 102] {
+                let (bubble, _) = rt
+                    .presented(&format!("bubble-1-{id}"))
+                    .unwrap_or_else(|| panic!("missing bubble-1-{id} at {width}x{height}"));
+                let (body, _) = rt
+                    .presented(&format!("bubble-1-{id}/body"))
+                    .unwrap_or_else(|| {
+                        panic!("missing body for bubble-1-{id} at {width}x{height}")
+                    });
+                assert!(
+                    bubble[2] <= max_expected,
+                    "bubble-1-{id} width {} exceeded {} at {width}x{height}",
+                    bubble[2],
+                    max_expected
+                );
+                assert!(
+                    body[0] + body[2] <= bubble[0] + bubble[2] + 0.5,
+                    "bubble-1-{id} body right edge {} exceeded bubble right edge {} at {width}x{height}",
+                    body[0] + body[2],
+                    bubble[0] + bubble[2]
+                );
+                assert!(
+                    body[3] > 30.0,
+                    "bubble-1-{id} body height {} did not wrap at {width}x{height}",
+                    body[3]
+                );
+            }
+
+            let (short_bubble, _) = rt
+                .presented("bubble-1-103")
+                .expect("missing short outgoing bubble");
+            assert!(
+                short_bubble[2] < 200.0,
+                "short bubble stretched to {} at {width}x{height}",
+                short_bubble[2]
+            );
+
+            // Clicking the inline URL opens the confirmation view.
+            rt.click("http://hub-ip:8090");
+            frame(&mut rt);
+            assert_eq!(
+                rt.state.inbox().unwrap().confirm_url.as_deref(),
+                Some("http://hub-ip:8090")
+            );
+            let (confirm_val, _) = rt
+                .presented("url-confirm-value")
+                .expect("missing url-confirm-value");
+            assert!(
+                confirm_val[0] + confirm_val[2] <= width + 0.5,
+                "url-confirm-value right edge {} exceeded viewport width {width}",
+                confirm_val[0] + confirm_val[2]
+            );
+
+            // An unbroken long URL in url-confirm also wraps within the viewport.
+            let long_url = format!("https://example.invalid/{}", "long-token-".repeat(12));
+            rt.update(move |s, _| {
+                if let Step::Ready(i) = &mut s.step {
+                    i.confirm_url = Some(long_url.clone());
+                }
+            });
+            frame(&mut rt);
+            let (confirm_long, _) = rt
+                .presented("url-confirm-value")
+                .expect("missing long url-confirm-value");
+            assert!(
+                confirm_long[0] + confirm_long[2] <= width + 0.5,
+                "long url-confirm-value right edge {} exceeded viewport width {width}",
+                confirm_long[0] + confirm_long[2]
+            );
+        }
+    }
+
+    #[test]
+    fn versions_change_on_inplace_message_and_chat_updates() {
+        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+
+        let inbox = rt.state.inbox().unwrap();
+        let m_before = messages_version(&inbox.snapshot.messages);
+        let c_before = chats_version(inbox, &[0]);
+
+        rt.update(|s, _| {
+            let Step::Ready(i) = &mut s.step else {
+                panic!("expected ready inbox");
+            };
+            i.snapshot.messages[0].text = "Edited body text".into();
+            i.snapshot.messages[0].edited = true;
+            i.snapshot.messages[0].read = true;
+            i.snapshot.chats[0].preview = "Edited body text".into();
+        });
+        frame(&mut rt);
+
+        let inbox = rt.state.inbox().unwrap();
+        assert_ne!(m_before, messages_version(&inbox.snapshot.messages));
+        assert_ne!(c_before, chats_version(inbox, &[0]));
+    }
+
+    #[test]
+    fn community_forum_topics_navigation_draft_isolation_and_readonly_channel() {
+        for (width, height) in [(1000.0, 700.0), (480.0, 640.0)] {
+            let (mut rt, rx) = ready(false, (width, height));
+            rt.update(|s, _| {
+                if let Step::Ready(i) = &mut s.step {
+                    i.snapshot.chats = vec![
+                        Chat {
+                            id: 10,
+                            title: "TeleRush Community".into(),
+                            kind: ChatKind::Forum,
+                            is_forum: true,
+                            member_count: 140,
+                            can_send: true,
+                            ..Default::default()
+                        },
+                        Chat {
+                            id: 20,
+                            title: "TeleRush Broadcast".into(),
+                            kind: ChatKind::Channel,
+                            member_count: 500,
+                            can_send: false,
+                            ..Default::default()
+                        },
+                    ];
+                }
+            });
+            frame(&mut rt);
+
+            // Open community -> shows topics list.
+            rt.click("chat-10");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Command::Messaging(Request::Open(10)))
+            ));
+            rt.update(|s, _| {
+                if let Step::Ready(i) = &mut s.step {
+                    i.snapshot.active = Some(10);
+                    i.snapshot.topics = vec![
+                        ForumTopic {
+                            thread_id: 1,
+                            name: "General".into(),
+                            is_general: true,
+                            unread: 2,
+                            preview: "Welcome".into(),
+                            ..Default::default()
+                        },
+                        ForumTopic {
+                            thread_id: 2,
+                            name: "Design".into(),
+                            preview: "Spacing".into(),
+                            ..Default::default()
+                        },
+                        ForumTopic {
+                            thread_id: 3,
+                            name: "Rules".into(),
+                            closed: true,
+                            preview: "Read only".into(),
+                            ..Default::default()
+                        },
+                    ];
+                }
+            });
+            frame(&mut rt);
+            assert!(rt.find("topics-list").is_some());
+            assert!(rt.find("topic-10-1").is_some());
+
+            // Open topic 1, type draft, return to topics, open topic 2 -> draft isolated.
+            rt.click("topic-10-1");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Command::Messaging(Request::OpenTopic {
+                    chat: 10,
+                    thread_id: 1
+                }))
+            ));
+            frame(&mut rt);
+            assert!(rt.find("topic-header").is_some());
+            rt.update(|s, _| {
+                if let Step::Ready(i) = &mut s.step {
+                    i.draft.text = "Draft in General".into();
+                }
+            });
+            rt.click("back-to-topics");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Command::Messaging(Request::CloseTopic(10)))
+            ));
+            frame(&mut rt);
+            assert!(rt.find("topics-list").is_some());
+            assert_eq!(
+                rt.state.inbox().unwrap().topic_drafts[&(10, 1)].text,
+                "Draft in General"
+            );
+
+            // Closed topic shows read-only notice.
+            rt.click("topic-10-3");
+            frame(&mut rt);
+            assert!(rt.find("read-only").is_some());
+            assert!(rt.find("Send").is_none());
+
+            // Channel shows read-only banner.
+            rt.update(|s, tx| s.select(Some(20), tx));
+            rt.update(|s, _| {
+                if let Step::Ready(i) = &mut s.step {
+                    i.snapshot.active = Some(20);
+                    i.snapshot.active_topic = None;
+                }
+            });
+            frame(&mut rt);
+            assert!(rt.find("read-only").is_some());
+            assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+        }
+    }
+
+    #[test]
+    fn sidebar_chat_right_click_context_menu() {
+        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        let (x, y) = rt.find("chat-1").expect("missing chat-1");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("pin")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.inbox().unwrap().pinned.contains(&1));
+
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                let mut d = TextEdit::default();
+                d.text = "Temp draft".into();
+                i.drafts.insert(1, d);
+            }
+        });
+        frame(&mut rt);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("clear-draft")).unwrap();
+        frame(&mut rt);
+        assert!(!rt.state.inbox().unwrap().has_draft(1));
+
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("info")).unwrap();
+        frame(&mut rt);
+        assert!(rt.state.inbox().unwrap().info_open);
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
 }
 
 impl Inbox {
@@ -2665,12 +3231,21 @@ impl Inbox {
     }
 
     fn draft_text(&self, id: i64) -> Option<&str> {
-        let text = if self.selected == Some(id) {
-            self.draft.text.trim()
-        } else {
-            self.drafts.get(&id).map(|d| d.text.trim())?
-        };
-        (!text.is_empty()).then_some(text)
+        if self.selected == Some(id) {
+            let text = self.draft.text.trim();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+        if let Some(text) = self.drafts.get(&id).map(|d| d.text.trim())
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+        self.topic_drafts
+            .iter()
+            .find(|((cid, _), d)| *cid == id && !d.text.trim().is_empty())
+            .map(|(_, d)| d.text.trim())
     }
 
     fn has_draft(&self, id: i64) -> bool {
@@ -3006,6 +3581,12 @@ impl Style {
             .shrink()
             .truncate(),
         );
+        if matches!(c.kind, ChatKind::Forum | ChatKind::Channel) {
+            line1 = line1.child(
+                self.copy(c.kind.label(), 11.0, 500.0, self.muted)
+                    .key("chat-kind"),
+            );
+        }
         if c.last_date > 0 {
             let stamp = format_sidebar_date(c.last_date, now_unix());
             line1 = line1.child(self.copy(stamp, 12.0, 400.0, self.muted).key("last-date"));
@@ -3107,6 +3688,9 @@ impl Style {
                 true
             })
             .on_press(move |s: &mut Login, tx: &mut Tx| s.select(Some(id), tx))
+            .on_secondary_press(move |s: &mut Login, p, tx: &mut Tx| {
+                s.open_chat_context_menu(id, p, tx);
+            })
             .child(accent_bar)
             .child(monogram)
             .child(col().grow(1.0).shrink().gap(2.0).child(line1).child(line2))
@@ -3441,6 +4025,7 @@ impl Style {
                 },
             ));
         }
+        let chats_ver = chats_version(inbox, &filtered_indices);
         let filtered_rc = Rc::new(filtered_indices);
         let row_indices_for_key = Rc::clone(&filtered_rc);
         let row_indices_for_view = Rc::clone(&filtered_rc);
@@ -3462,12 +4047,15 @@ impl Style {
                 },
             )
             .virtual_rows_version((
+                self.paper,
+                self.scale.to_bits(),
                 inbox.folder as u8,
                 inbox.sort as u8,
                 inbox.settings_open,
                 inbox.diagnostics_open,
                 settings.density as u8,
                 filtered_ids,
+                chats_ver,
             ));
         let mut list_col = col()
             .key("chat-list-col")
@@ -4238,6 +4826,7 @@ impl Style {
         let mut item = col()
             .key(format!("bubble-{chat}-{id}"))
             .max_w(560.0 * self.scale)
+            .shrink()
             .px(bubble_px)
             .py(bubble_py)
             .gap(4.0)
@@ -4291,17 +4880,19 @@ impl Style {
                 .key("sender")
                 .selectable(true)
                 .selection_color(self.selection_fill())
-                .wrap(),
+                .wrap_anywhere()
+                .shrink(),
             );
         }
         if !m.text.is_empty() {
-            let mut body_col = col().gap(4.0);
+            let mut body_col = col().key("body").gap(4.0).shrink();
             for block in parse_rich_blocks(&m.text) {
                 match block {
                     RichBlock::CodeBlock(code) => {
                         body_col = body_col.child(
                             col()
                                 .key("code-block")
+                                .shrink()
                                 .px(10.0)
                                 .py(8.0)
                                 .radius(8.0)
@@ -4317,73 +4908,75 @@ impl Style {
                                         .color(Color::srgb(self.ink))
                                         .selectable(true)
                                         .selection_color(self.selection_fill())
-                                        .wrap(),
+                                        .wrap_anywhere()
+                                        .shrink(),
                                 ),
                         );
                     }
                     RichBlock::Paragraph(spans) => {
-                        let mut line_row = row().gap(2.0).flex_wrap().center_y();
+                        let mut content = String::new();
+                        let mut spans_vec = Vec::new();
+                        let mut links = Vec::new();
                         for span in spans {
                             match span {
-                                InlineSpan::Plain(t) => {
-                                    line_row = line_row.child(
-                                        self.copy(t, 15.0, 400.0, self.ink)
-                                            .key("body")
-                                            .selectable(true)
-                                            .selection_color(self.selection_fill())
-                                            .wrap(),
-                                    );
-                                }
+                                InlineSpan::Plain(t) => content.push_str(&t),
                                 InlineSpan::Code(code) => {
-                                    line_row = line_row.child(
-                                        row()
-                                            .px(4.0)
-                                            .py(1.0)
-                                            .radius(4.0)
-                                            .fill(Color::srgb(self.paper))
-                                            .border(1.0, Color::srgb(self.divider))
-                                            .child(
-                                                text(code)
-                                                    .font(
-                                                        TextStyle::new(13.0 * self.scale, 400.0)
-                                                            .family(rune::Family::Named(
-                                                                "ui-monospace",
-                                                            ))
-                                                            .lh(18.0 * self.scale),
-                                                    )
-                                                    .color(Color::srgb(self.ink))
-                                                    .selectable(true)
-                                                    .selection_color(self.selection_fill()),
-                                            ),
+                                    let start = content.len();
+                                    content.push_str(&code);
+                                    let end = content.len();
+                                    spans_vec.push(
+                                        Span::new(start, end)
+                                            .mono()
+                                            .size(13.0 * self.scale)
+                                            .bg(Color::srgb(self.paper), 3.0),
                                     );
                                 }
                                 InlineSpan::Link(url) => {
-                                    let target_url = url.clone();
-                                    line_row = line_row.child(
-                                        row()
-                                            .role("link")
-                                            .label(format!("Open link {url}"))
-                                            .radius(4.0)
-                                            .focus_ring(2.0, 2.0, Color::srgb(self.teal))
-                                            .focusable(true)
-                                            .press_on_return()
-                                            .hover(Color::srgb(self.teal).alpha(0.1))
-                                            .on_press(move |s: &mut Login, _: &mut Tx| {
-                                                if let Step::Ready(i) = &mut s.step {
-                                                    i.confirm_url = Some(target_url.clone());
-                                                }
-                                            })
-                                            .child(
-                                                self.copy(url, 15.0, 500.0, self.teal)
-                                                    .selectable(true)
-                                                    .selection_color(self.selection_fill())
-                                                    .wrap(),
-                                            ),
+                                    let start = content.len();
+                                    content.push_str(&url);
+                                    let end = content.len();
+                                    spans_vec.push(
+                                        Span::new(start, end)
+                                            .color(Color::srgb(self.teal))
+                                            .weight(500.0),
                                     );
+                                    links.push((start..end, url));
                                 }
                             }
                         }
-                        body_col = body_col.child(line_row);
+                        let mut p = if spans_vec.is_empty() {
+                            text(content)
+                        } else {
+                            rich(content, spans_vec)
+                        }
+                        .font(TextStyle::new(15.0 * self.scale, 400.0).lh(21.0 * self.scale))
+                        .color(Color::srgb(self.ink))
+                        .selectable(true)
+                        .selection_color(self.selection_fill())
+                        .wrap_anywhere()
+                        .shrink();
+                        let has_links = !links.is_empty();
+                        for (range, url) in links {
+                            p = p.link(
+                                Link::new(range, url.clone())
+                                    .href(url.clone())
+                                    .label(format!("Open link {url}"))
+                                    .hover(
+                                        LinkPaint::new()
+                                            .underline(Color::srgb(self.teal))
+                                            .bg(Color::srgb(self.teal).alpha(0.10)),
+                                    )
+                                    .focused(LinkPaint::new().ring(Color::srgb(self.teal), 2.0)),
+                            );
+                        }
+                        if has_links {
+                            p = p.on_link(|s: &mut Login, url, _| {
+                                if let Step::Ready(i) = &mut s.step {
+                                    i.confirm_url = Some(url.to_owned());
+                                }
+                            });
+                        }
+                        body_col = body_col.child(p);
                     }
                 }
             }
@@ -4395,7 +4988,8 @@ impl Style {
                     .key("file")
                     .selectable(true)
                     .selection_color(self.selection_fill())
-                    .wrap(),
+                    .wrap_anywhere()
+                    .shrink(),
             );
             item = item.child(match file.status {
                 Transfer::Available if file.size <= 20 * MIB => row().child(self.icon_button(
@@ -4449,7 +5043,8 @@ impl Style {
                         self.muted,
                     )
                     .key("transfer")
-                    .wrap(),
+                    .wrap_anywhere()
+                    .shrink(),
             });
         }
         if m.failed {
@@ -4461,19 +5056,21 @@ impl Style {
                     self.muted,
                 )
                 .key("delivery")
-                .wrap(),
+                .wrap_anywhere()
+                .shrink(),
             );
         }
         if !meta.is_empty() {
             item = item.child(
                 row()
+                    .key("meta-row")
                     .justify_end()
                     .child(self.copy(meta, 12.0, 400.0, self.muted).key("meta")),
             );
         }
         if m.failed && !m.text.is_empty() && can_send {
             let retry_text = m.text.to_string();
-            item = item.child(row().child(self.icon_button(
+            item = item.child(row().key("retry-row").child(self.icon_button(
                 format!("retry-{chat}-{id}"),
                 "Retry sending message",
                 IconKind::Retry,
@@ -4493,7 +5090,11 @@ impl Style {
                 },
             )));
         }
-        let mut group = col().gap(2.0).child(item);
+        let mut group = col()
+            .gap(2.0)
+            .max_w(560.0 * self.scale)
+            .shrink()
+            .child(item);
         if is_selected {
             let mut ctx_actions = row().key("message-actions").gap(6.0).flex_wrap().center_y();
             if !m.text.is_empty() {
@@ -4719,15 +5320,27 @@ impl Style {
                 move |s, _| s.pick(id),
             ));
         }
-        if !c.can_send {
-            return composer.child(
-                bar.child(
-                    self.hint("You can’t send text in this chat.")
-                        .key("read-only")
-                        .shrink(),
-                )
-                .child(actions),
-            );
+        let closed_topic = i.snapshot.active_topic.is_some_and(|tid| {
+            i.snapshot
+                .topics
+                .iter()
+                .any(|t| t.thread_id == tid && t.closed)
+        });
+        if !c.can_send || closed_topic {
+            let notice = if closed_topic {
+                "This topic is closed."
+            } else if c.kind == ChatKind::Channel {
+                "Broadcast channel — read only."
+            } else {
+                "You can’t send text in this chat."
+            };
+            let mut ro_bar = bar.child(self.hint(notice).key("read-only").shrink());
+            if c.can_send || closed_topic {
+                // Keep actions empty when closed topic blocks sends.
+            } else {
+                ro_bar = ro_bar.child(actions);
+            }
+            return composer.child(ro_bar);
         }
         let mut field = text_input(
             &i.draft,
@@ -4830,12 +5443,14 @@ impl Style {
                     self.ink,
                 )
                 .w_full()
-                .wrap(),
+                .wrap_anywhere()
+                .shrink(),
             )
             .child(
                 self.copy(format!("File: {filename}"), 15.0, 400.0, self.ink)
                     .w_full()
-                    .wrap(),
+                    .wrap_anywhere()
+                    .shrink(),
             )
             .child(self.hint(format!(
                 "{}. Photos: JPEG or PNG up to 10 MiB. Documents: up to 20 MiB.",
@@ -4886,7 +5501,7 @@ impl Style {
                     .shrink()
                     .selectable(true)
                     .selection_color(self.selection_fill())
-                    .wrap()
+                    .wrap_anywhere()
                     .max_lines(2),
             );
         if let Preview::Text { content, .. } = &v.preview {
@@ -5032,7 +5647,24 @@ impl Style {
                 true,
                 Login::close_info,
             ));
-        let status_parts = [
+        let mut status_parts = vec![Some(c.kind.label())];
+        let member_label = (c.member_count > 0).then(|| {
+            if c.kind == ChatKind::Channel {
+                format!("{} subscribers", c.member_count)
+            } else {
+                format!("{} members", c.member_count)
+            }
+        });
+        if let Some(m) = member_label.as_deref() {
+            status_parts.push(Some(m));
+        }
+        let topic_label = c
+            .is_forum
+            .then(|| format!("{} topics", i.snapshot.topics.len()));
+        if let Some(t) = topic_label.as_deref() {
+            status_parts.push(Some(t));
+        }
+        status_parts.extend([
             if c.muted { Some("Muted") } else { None },
             if c.unread > 0 {
                 Some("Unread messages")
@@ -5044,7 +5676,7 @@ impl Style {
             } else {
                 Some("Read-only")
             },
-        ];
+        ]);
         let status_line: String = status_parts
             .into_iter()
             .flatten()
@@ -5164,6 +5796,84 @@ impl Style {
         }
     }
 
+    fn topic_row(self, chat_id: i64, topic: &ForumTopic) -> El {
+        let tid = topic.thread_id;
+        let mut badge_parts = Vec::new();
+        if topic.is_general {
+            badge_parts.push("General");
+        }
+        if topic.closed {
+            badge_parts.push("Closed");
+        }
+        if topic.pinned {
+            badge_parts.push("Pinned");
+        }
+        let mut line1 = row().w_full().gap(6.0).center_y().child(
+            self.copy(plain_name(&topic.name), 14.0, 600.0, self.ink)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        );
+        if !badge_parts.is_empty() {
+            line1 = line1.child(self.copy(badge_parts.join(" · "), 11.0, 500.0, self.muted));
+        }
+        if topic.last_date > 0 {
+            line1 = line1.child(self.copy(
+                format_sidebar_date(topic.last_date, now_unix()),
+                12.0,
+                400.0,
+                self.muted,
+            ));
+        }
+        let mut line2 = row().w_full().gap(6.0).center_y().child(
+            self.copy(
+                if topic.preview.is_empty() {
+                    "No messages yet.".to_owned()
+                } else {
+                    plain_name(&topic.preview)
+                },
+                13.0,
+                400.0,
+                self.muted,
+            )
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+        );
+        if topic.unread > 0 {
+            line2 = line2.child(
+                row()
+                    .key("topic-unread")
+                    .px(6.0)
+                    .min_h(18.0)
+                    .center()
+                    .radius(9.0)
+                    .fill(Color::srgb(self.teal))
+                    .child(self.copy(topic.unread.to_string(), 11.0, 600.0, self.paper)),
+            );
+        }
+        col()
+            .key(topic_key(chat_id, tid))
+            .role("button")
+            .label(format!("Open topic {}", plain_name(&topic.name)))
+            .w_full()
+            .min_h(56.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(Color::srgb(self.side))
+            .border(1.0, Color::srgb(self.divider))
+            .focusable(true)
+            .tab_always(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+            .hover(Color::srgb(self.teal).alpha(0.08))
+            .on_press(move |s: &mut Login, tx: &mut Tx| s.open_topic(chat_id, tid, tx))
+            .child(line1)
+            .child(line2)
+    }
+
     fn url_confirm_view(self, url: &str) -> El {
         let confirmed = url.to_owned();
         col()
@@ -5176,9 +5886,11 @@ impl Style {
             .child(
                 self.copy(url.to_owned(), 14.0, 400.0, self.teal)
                     .key("url-confirm-value")
+                    .w_full()
                     .selectable(true)
                     .selection_color(self.selection_fill())
-                    .wrap(),
+                    .wrap_anywhere()
+                    .shrink(),
             )
             .child(
                 row()
@@ -5235,7 +5947,7 @@ impl Style {
                     .shrink()
                     .selectable(true)
                     .selection_color(self.selection_fill())
-                    .wrap()
+                    .wrap_anywhere()
                     .max_lines(2),
             );
         }
@@ -5248,8 +5960,141 @@ impl Style {
                 .child(opening.child(self.hint(status).live_region(LiveRegion::Polite)));
         };
         let snap = &i.snapshot;
-        let busy = snap.loading_history;
         let is_pinned = i.pinned.contains(&id);
+        if c.is_forum && snap.active_topic.is_none() && !snap.viewing_all_messages {
+            let mut subtitle_parts = vec!["Community".to_owned()];
+            if c.member_count > 0 {
+                subtitle_parts.push(format!("{} members", c.member_count));
+            }
+            if !snap.topics.is_empty() {
+                subtitle_parts.push(format!("{} topics", snap.topics.len()));
+            }
+            controls = controls
+                .child(
+                    self.button_with_key("all-messages", "All messages", true, move |s, tx| {
+                        s.open_all_messages(id, tx)
+                    }),
+                )
+                .child(self.icon_button(
+                    "Info",
+                    "Info",
+                    IconKind::Info,
+                    false,
+                    i.info_open,
+                    true,
+                    Login::toggle_info,
+                ));
+            let mut list_body = col()
+                .key("topics-list")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .px(12.0)
+                .py(8.0)
+                .gap(4.0);
+            if snap.loading_topics {
+                list_body = list_body.child(
+                    self.hint("Loading topics…")
+                        .key("topics-loading")
+                        .px(8.0)
+                        .py(6.0),
+                );
+            } else if snap.topics.is_empty() {
+                list_body = list_body.child(
+                    self.hint("No topics yet.")
+                        .key("topics-empty")
+                        .px(8.0)
+                        .py(6.0),
+                );
+            }
+            for topic in &snap.topics {
+                list_body = list_body.child(self.topic_row(id, topic));
+            }
+            if snap.more_topics && !snap.loading_topics {
+                list_body = list_body.child(row().px(4.0).py(6.0).child(self.button_with_key(
+                    "Load more topics",
+                    "Load more topics",
+                    true,
+                    move |s, _| s.request(Request::MoreTopics(id)),
+                )));
+            }
+            return pane
+                .child(controls)
+                .child(
+                    self.hint(subtitle_parts.join(" · "))
+                        .key("topics-status")
+                        .px(16.0)
+                        .pb(6.0)
+                        .live_region(LiveRegion::Polite),
+                )
+                .child(self.hline())
+                .child(list_body);
+        }
+        if let Some(tid) = snap.active_topic {
+            let topic_name = snap
+                .topics
+                .iter()
+                .find(|t| t.thread_id == tid)
+                .map(|t| plain_name(&t.name))
+                .unwrap_or_else(|| "Topic".to_owned());
+            let mut topic_bar = row()
+                .key("topic-header")
+                .w_full()
+                .px(16.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .child(self.icon_text_button(
+                    "back-to-topics",
+                    "Back to topics",
+                    "Topics",
+                    IconKind::Back,
+                    false,
+                    move |s, tx| s.close_topic(id, tx),
+                ))
+                .child(
+                    self.copy(topic_name, 14.0, 600.0, self.teal)
+                        .key("topic-title")
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                );
+            if snap.topics.iter().any(|t| t.thread_id == tid && t.closed) {
+                topic_bar = topic_bar.child(self.copy("Closed", 12.0, 500.0, self.muted));
+            }
+            pane = pane
+                .on_escape(move |s: &mut Login, tx| s.close_topic(id, tx))
+                .child(topic_bar);
+        } else if snap.viewing_all_messages && c.is_forum {
+            pane = pane.child(
+                row()
+                    .key("topic-header")
+                    .w_full()
+                    .px(16.0)
+                    .py(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(self.icon_text_button(
+                        "back-to-topics",
+                        "Back to topics",
+                        "Topics",
+                        IconKind::Back,
+                        false,
+                        move |s, tx| s.close_topic(id, tx),
+                    ))
+                    .child(
+                        self.copy("All messages", 14.0, 600.0, self.teal)
+                            .key("topic-title")
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    ),
+            );
+        }
+        let busy = snap.loading_history;
         controls = controls
             .child(self.icon_button(
                 "Older",
@@ -5487,10 +6332,13 @@ impl Style {
                             },
                         )
                         .virtual_rows_version((
+                            self.paper,
+                            self.scale.to_bits(),
                             density as u8,
                             active_match,
                             selected_message,
                             i.copied_msg,
+                            messages_version(&snap.messages),
                         )),
                 ),
         )

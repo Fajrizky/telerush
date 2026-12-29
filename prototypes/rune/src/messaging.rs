@@ -10,6 +10,13 @@ pub(crate) use engine::Engine;
 pub enum Request {
     MoreChats,
     Open(i64),
+    OpenTopic {
+        chat: i64,
+        thread_id: i64,
+    },
+    CloseTopic(i64),
+    OpenAllMessages(i64),
+    MoreTopics(i64),
     Close,
     Older(i64),
     Latest(i64),
@@ -43,10 +50,47 @@ pub enum Request {
     Notifications(bool),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChatKind {
+    #[default]
+    Private,
+    Group,
+    Forum,
+    Channel,
+}
+
+impl ChatKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Private => "Direct",
+            Self::Group => "Group",
+            Self::Forum => "Community",
+            Self::Channel => "Channel",
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct ForumTopic {
+    pub thread_id: i64,
+    pub name: Arc<str>,
+    pub unread: u32,
+    pub pinned: bool,
+    pub closed: bool,
+    pub is_general: bool,
+    pub preview: Arc<str>,
+    pub last_date: i64,
+}
+
 #[derive(Default, Clone)]
 pub struct Snapshot {
     pub chats: Vec<Chat>,
     pub active: Option<i64>,
+    pub active_topic: Option<i64>,
+    pub viewing_all_messages: bool,
+    pub topics: Vec<ForumTopic>,
+    pub loading_topics: bool,
+    pub more_topics: bool,
     pub messages: Vec<Message>,
     pub loading_chats: bool,
     pub loading_history: bool,
@@ -62,6 +106,9 @@ pub struct Chat {
     pub id: i64,
     pub title: Arc<str>,
     pub preview: Arc<str>,
+    pub kind: ChatKind,
+    pub member_count: u32,
+    pub is_forum: bool,
     pub unread: u32,
     pub last_date: i64,
     pub muted: bool,
