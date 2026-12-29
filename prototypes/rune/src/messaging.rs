@@ -76,6 +76,16 @@ pub enum Request {
         emoji: String,
         add: bool,
     },
+    VotePoll {
+        chat: i64,
+        message_id: i64,
+        option_ids: Vec<i32>,
+    },
+    PinMessage {
+        chat: i64,
+        message_id: i64,
+        pin: bool,
+    },
     GlobalSearch(String),
     ClearGlobalSearch,
     SearchContacts(String),
@@ -246,10 +256,31 @@ pub struct Reaction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EntityKind {
+    Bold,
+    Italic,
+    Code,
+    Pre,
+    Spoiler,
+    Url,
+    TextUrl(Arc<str>),
+    Mention,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TextEntity {
+    pub offset: usize,
+    pub length: usize,
+    pub kind: EntityKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RichMedia {
     Poll {
         question: Arc<str>,
         options: Vec<(Arc<str>, u32, u8)>,
+        chosen_options: Vec<usize>,
+        allows_multiple: bool,
         total_voters: u32,
         is_closed: bool,
     },
@@ -270,6 +301,7 @@ pub struct Message {
     pub id: i64,
     pub sender: Arc<str>,
     pub text: Arc<str>,
+    pub entities: Vec<TextEntity>,
     pub reply_to: Option<ReplyInfo>,
     pub reactions: Vec<Reaction>,
     pub rich_media: Option<RichMedia>,

@@ -889,3 +889,67 @@ fn archive_server_drafts_and_saved_messages() {
     let open = take(&mut e, "openChat");
     assert_eq!(open["chat_id"], 777);
 }
+
+#[test]
+fn poll_vote_pin_message_and_utf16_entities() {
+    let (mut e, hist) = opened();
+    page(&mut e, &hist, vec![message(1, 20)]);
+
+    e.request(Request::VotePoll {
+        chat: 1,
+        message_id: 20,
+        option_ids: vec![1],
+    });
+    let vote = take(&mut e, "setPollAnswer");
+    assert_eq!(vote["message_id"], 20);
+    assert_eq!(vote["option_ids"], json!([1]));
+
+    e.request(Request::PinMessage {
+        chat: 1,
+        message_id: 20,
+        pin: true,
+    });
+    let pin = take(&mut e, "pinChatMessage");
+    assert_eq!(pin["message_id"], 20);
+
+    e.request(Request::PinMessage {
+        chat: 1,
+        message_id: 20,
+        pin: false,
+    });
+    let unpin = take(&mut e, "unpinChatMessage");
+    assert_eq!(unpin["message_id"], 20);
+
+    // Emoji surrogate pair test: "🌿 " is 3 UTF-16 code units (4 + 1 = 5 UTF-8 bytes).
+    let entities = parse_entities(&json!({
+        "@type":"messageText",
+        "text":{
+            "text":"🌿 bold link",
+            "entities":[
+                {"offset":3,"length":4,"type":{"@type":"textEntityTypeBold"}},
+                {"offset":8,"length":4,"type":{"@type":"textEntityTypeTextUrl","url":"https://example.com"}}
+            ]
+        }
+    }));
+    assert_eq!(entities.len(), 2);
+    assert_eq!(entities[0].offset, 5);
+    assert_eq!(entities[0].length, 4);
+    assert_eq!(entities[0].kind, EntityKind::Bold);
+    assert_eq!(entities[1].offset, 10);
+    assert_eq!(entities[1].length, 4);
+    assert_eq!(
+        entities[1].kind,
+        EntityKind::TextUrl("https://example.com".into())
+    );
+
+    let built = build_formatted_text("hi **bold** *it* `cd` ```pre```");
+    assert_eq!(built["text"], "hi bold it cd pre");
+    assert_eq!(built["entities"].as_array().unwrap().len(), 4);
+    assert_eq!(built["entities"][0]["type"]["@type"], "textEntityTypeBold");
+    assert_eq!(
+        built["entities"][1]["type"]["@type"],
+        "textEntityTypeItalic"
+    );
+    assert_eq!(built["entities"][2]["type"]["@type"], "textEntityTypeCode");
+    assert_eq!(built["entities"][3]["type"]["@type"], "textEntityTypePre");
+}

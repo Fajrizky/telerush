@@ -17,9 +17,9 @@ use std::{
 use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
-    Attachment, Chat, ChatKind, ConnectionState, ContactHit, ForumTopic, Message, Preview,
-    ReplyInfo, Request, RichMedia, Snapshot, Transfer, is_safe_download_path, load_image_preview,
-    read_text_preview,
+    Attachment, Chat, ChatKind, ConnectionState, ContactHit, EntityKind, ForumTopic, Message,
+    Preview, ReplyInfo, Request, RichMedia, Snapshot, TextEntity, Transfer, is_safe_download_path,
+    load_image_preview, read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -597,6 +597,7 @@ fn messages_version(messages: &[Message]) -> u64 {
         m.sender.as_ref().hash(&mut h);
         m.outgoing.hash(&mut h);
         m.text.as_ref().hash(&mut h);
+        m.entities.hash(&mut h);
         m.pending.hash(&mut h);
         m.failed.hash(&mut h);
         m.date.hash(&mut h);
@@ -1106,10 +1107,31 @@ impl Login {
             return;
         }
         let existing_reactions = m.reactions.clone();
+        let is_msg_pinned = i
+            .snapshot
+            .pinned_message
+            .as_ref()
+            .is_some_and(|p| p.message_id == msg_id);
+        menu = menu.item(PopupItem::new(
+            "pin-msg",
+            if is_msg_pinned {
+                "Unpin message"
+            } else {
+                "Pin message"
+            },
+        ));
         tx.popup_menu(menu, anchor, move |s: &mut Login, picked, tx| {
             let Some(action) = picked else {
                 return;
             };
+            if action == "pin-msg" {
+                s.request(Request::PinMessage {
+                    chat,
+                    message_id: msg_id,
+                    pin: !is_msg_pinned,
+                });
+                return;
+            }
             if let Some(emoji) = action.strip_prefix("react:") {
                 let already_chosen = existing_reactions
                     .iter()
@@ -3432,6 +3454,7 @@ mod tests {
                         sender: "Test participant".into(),
                         outgoing: false,
                         text: "Agent butuh public key dari hub. Konfigurasi di /etc/beszel-agent.conf (EnvironmentFile). Isi file tersebut perlu KEY atau KEY_FILE + HUB_URL (jika hub remote).".into(),
+                        entities: Vec::new(),
                         reply_to: None,
                         reactions: Vec::new(),
                         rich_media: None,
@@ -3452,6 +3475,7 @@ mod tests {
                             .chain("very-long-segment-".repeat(8).chars())
                             .collect::<String>()
                             .into(),
+                        entities: Vec::new(),
                         reply_to: None,
                         reactions: Vec::new(),
                         rich_media: None,
@@ -3467,6 +3491,7 @@ mod tests {
                         sender: "You".into(),
                         outgoing: true,
                         text: "Hi".into(),
+                        entities: Vec::new(),
                         reply_to: None,
                         reactions: Vec::new(),
                         rich_media: None,
@@ -4054,14 +4079,20 @@ mod tests {
 
     #[test]
     fn rich_media_cards_render_in_bubbles() {
-        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
         rt.click("chat-1");
         event(&mut rt, Some(1));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
         rt.update(|s, _| {
             if let Step::Ready(i) = &mut s.step {
                 i.snapshot.messages[0].rich_media = Some(RichMedia::Poll {
                     question: "Best toolkit?".into(),
                     options: vec![("Rune".into(), 5, 100)],
+                    chosen_options: Vec::new(),
+                    allows_multiple: false,
                     total_voters: 5,
                     is_closed: false,
                 });
@@ -4069,6 +4100,48 @@ mod tests {
         });
         frame(&mut rt);
         assert!(rt.find("rich-media").is_some());
+        rt.click("poll-opt-1-11-0");
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::VotePoll {
+                chat: 1,
+                message_id: 11,
+                ref option_ids
+            })) if option_ids == &[0]
+        ));
+        let (x, y) = rt.find("bubble-1-11").expect("bubble-1-11");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("pin-msg")).unwrap();
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::PinMessage {
+                chat: 1,
+                message_id: 11,
+                pin: true
+            }))
+        ));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.messages[0].text = "bold link".into();
+                i.snapshot.messages[0].entities = vec![
+                    TextEntity {
+                        offset: 0,
+                        length: 4,
+                        kind: EntityKind::Bold,
+                    },
+                    TextEntity {
+                        offset: 5,
+                        length: 4,
+                        kind: EntityKind::TextUrl("https://example.com".into()),
+                    },
+                ];
+            }
+        });
+        frame(&mut rt);
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
 
@@ -6227,97 +6300,187 @@ impl Style {
         }
         if !m.text.is_empty() {
             let mut body_col = col().key("body").gap(4.0).shrink();
-            for block in parse_rich_blocks(&m.text) {
-                match block {
-                    RichBlock::CodeBlock(code) => {
-                        body_col = body_col.child(
-                            col()
-                                .key("code-block")
-                                .shrink()
-                                .px(10.0)
-                                .py(8.0)
-                                .radius(8.0)
-                                .fill(Color::srgb(self.paper))
-                                .border(1.0, Color::srgb(self.divider))
-                                .child(
-                                    text(code)
-                                        .font(
-                                            TextStyle::new(13.0 * self.scale, 400.0)
-                                                .family(rune::Family::Named("ui-monospace"))
-                                                .lh(18.0 * self.scale),
-                                        )
-                                        .color(Color::srgb(self.ink))
-                                        .selectable(true)
-                                        .selection_color(self.selection_fill())
-                                        .wrap_anywhere()
-                                        .shrink(),
-                                ),
-                        );
+            if !m.entities.is_empty() {
+                let text_str = m.text.to_string();
+                let mut spans_vec = Vec::new();
+                let mut links = Vec::new();
+                for ent in &m.entities {
+                    let start = ent.offset;
+                    let end = ent.offset.saturating_add(ent.length);
+                    if end > text_str.len()
+                        || !text_str.is_char_boundary(start)
+                        || !text_str.is_char_boundary(end)
+                    {
+                        continue;
                     }
-                    RichBlock::Paragraph(spans) => {
-                        let mut content = String::new();
-                        let mut spans_vec = Vec::new();
-                        let mut links = Vec::new();
-                        for span in spans {
-                            match span {
-                                InlineSpan::Plain(t) => content.push_str(&t),
-                                InlineSpan::Code(code) => {
-                                    let start = content.len();
-                                    content.push_str(&code);
-                                    let end = content.len();
-                                    spans_vec.push(
-                                        Span::new(start, end)
-                                            .mono()
-                                            .size(13.0 * self.scale)
-                                            .bg(Color::srgb(self.paper), 3.0),
-                                    );
-                                }
-                                InlineSpan::Link(url) => {
-                                    let start = content.len();
-                                    content.push_str(&url);
-                                    let end = content.len();
-                                    spans_vec.push(
-                                        Span::new(start, end)
-                                            .color(Color::srgb(self.teal))
-                                            .weight(500.0),
-                                    );
-                                    links.push((start..end, url));
-                                }
-                            }
+                    match &ent.kind {
+                        EntityKind::Bold => {
+                            spans_vec.push(Span::new(start, end).bold());
                         }
-                        let mut p = if spans_vec.is_empty() {
-                            text(content)
-                        } else {
-                            rich(content, spans_vec)
+                        EntityKind::Italic => {
+                            spans_vec.push(Span::new(start, end).italic());
                         }
-                        .font(TextStyle::new(15.0 * self.scale, 400.0).lh(21.0 * self.scale))
-                        .color(Color::srgb(self.ink))
-                        .selectable(true)
-                        .selection_color(self.selection_fill())
-                        .wrap_anywhere()
-                        .shrink();
-                        let has_links = !links.is_empty();
-                        for (range, url) in links {
-                            p = p.link(
-                                Link::new(range, url.clone())
-                                    .href(url.clone())
-                                    .label(format!("Open link {url}"))
-                                    .hover(
-                                        LinkPaint::new()
-                                            .underline(Color::srgb(self.teal))
-                                            .bg(Color::srgb(self.teal).alpha(0.10)),
-                                    )
-                                    .focused(LinkPaint::new().ring(Color::srgb(self.teal), 2.0)),
+                        EntityKind::Code | EntityKind::Pre => {
+                            spans_vec.push(
+                                Span::new(start, end)
+                                    .mono()
+                                    .size(13.0 * self.scale)
+                                    .bg(Color::srgb(self.paper), 3.0),
                             );
                         }
-                        if has_links {
-                            p = p.on_link(|s: &mut Login, url, _| {
-                                if let Step::Ready(i) = &mut s.step {
-                                    i.confirm_url = Some(url.to_owned());
-                                }
-                            });
+                        EntityKind::Spoiler => {
+                            spans_vec.push(
+                                Span::new(start, end)
+                                    .color(Color::srgb(self.muted))
+                                    .bg(Color::srgb(self.divider), 2.0),
+                            );
                         }
-                        body_col = body_col.child(p);
+                        EntityKind::Mention => {
+                            spans_vec.push(Span::new(start, end).color(Color::srgb(self.teal)));
+                        }
+                        EntityKind::Url => {
+                            let url = text_str[start..end].to_owned();
+                            spans_vec.push(
+                                Span::new(start, end)
+                                    .color(Color::srgb(self.teal))
+                                    .weight(500.0),
+                            );
+                            links.push((start..end, url));
+                        }
+                        EntityKind::TextUrl(url) => {
+                            spans_vec.push(
+                                Span::new(start, end)
+                                    .color(Color::srgb(self.teal))
+                                    .weight(500.0),
+                            );
+                            links.push((start..end, url.to_string()));
+                        }
+                    }
+                }
+                let mut p = rich(text_str, spans_vec)
+                    .font(TextStyle::new(15.0 * self.scale, 400.0).lh(21.0 * self.scale))
+                    .color(Color::srgb(self.ink))
+                    .selectable(true)
+                    .selection_color(self.selection_fill())
+                    .wrap_anywhere()
+                    .shrink();
+                let has_links = !links.is_empty();
+                for (range, url) in links {
+                    p = p.link(
+                        Link::new(range, url.clone())
+                            .href(url.clone())
+                            .label(format!("Open link {url}"))
+                            .hover(
+                                LinkPaint::new()
+                                    .underline(Color::srgb(self.teal))
+                                    .bg(Color::srgb(self.teal).alpha(0.10)),
+                            )
+                            .focused(LinkPaint::new().ring(Color::srgb(self.teal), 2.0)),
+                    );
+                }
+                if has_links {
+                    p = p.on_link(|s: &mut Login, url, _| {
+                        if let Step::Ready(i) = &mut s.step {
+                            i.confirm_url = Some(url.to_owned());
+                        }
+                    });
+                }
+                body_col = body_col.child(p);
+            } else {
+                for block in parse_rich_blocks(&m.text) {
+                    match block {
+                        RichBlock::CodeBlock(code) => {
+                            body_col = body_col.child(
+                                col()
+                                    .key("code-block")
+                                    .shrink()
+                                    .px(10.0)
+                                    .py(8.0)
+                                    .radius(8.0)
+                                    .fill(Color::srgb(self.paper))
+                                    .border(1.0, Color::srgb(self.divider))
+                                    .child(
+                                        text(code)
+                                            .font(
+                                                TextStyle::new(13.0 * self.scale, 400.0)
+                                                    .family(rune::Family::Named("ui-monospace"))
+                                                    .lh(18.0 * self.scale),
+                                            )
+                                            .color(Color::srgb(self.ink))
+                                            .selectable(true)
+                                            .selection_color(self.selection_fill())
+                                            .wrap_anywhere()
+                                            .shrink(),
+                                    ),
+                            );
+                        }
+                        RichBlock::Paragraph(spans) => {
+                            let mut content = String::new();
+                            let mut spans_vec = Vec::new();
+                            let mut links = Vec::new();
+                            for span in spans {
+                                match span {
+                                    InlineSpan::Plain(t) => content.push_str(&t),
+                                    InlineSpan::Code(code) => {
+                                        let start = content.len();
+                                        content.push_str(&code);
+                                        let end = content.len();
+                                        spans_vec.push(
+                                            Span::new(start, end)
+                                                .mono()
+                                                .size(13.0 * self.scale)
+                                                .bg(Color::srgb(self.paper), 3.0),
+                                        );
+                                    }
+                                    InlineSpan::Link(url) => {
+                                        let start = content.len();
+                                        content.push_str(&url);
+                                        let end = content.len();
+                                        spans_vec.push(
+                                            Span::new(start, end)
+                                                .color(Color::srgb(self.teal))
+                                                .weight(500.0),
+                                        );
+                                        links.push((start..end, url));
+                                    }
+                                }
+                            }
+                            let mut p = if spans_vec.is_empty() {
+                                text(content)
+                            } else {
+                                rich(content, spans_vec)
+                            }
+                            .font(TextStyle::new(15.0 * self.scale, 400.0).lh(21.0 * self.scale))
+                            .color(Color::srgb(self.ink))
+                            .selectable(true)
+                            .selection_color(self.selection_fill())
+                            .wrap_anywhere()
+                            .shrink();
+                            let has_links = !links.is_empty();
+                            for (range, url) in links {
+                                p = p.link(
+                                    Link::new(range, url.clone())
+                                        .href(url.clone())
+                                        .label(format!("Open link {url}"))
+                                        .hover(
+                                            LinkPaint::new()
+                                                .underline(Color::srgb(self.teal))
+                                                .bg(Color::srgb(self.teal).alpha(0.10)),
+                                        )
+                                        .focused(
+                                            LinkPaint::new().ring(Color::srgb(self.teal), 2.0),
+                                        ),
+                                );
+                            }
+                            if has_links {
+                                p = p.on_link(|s: &mut Login, url, _| {
+                                    if let Step::Ready(i) = &mut s.step {
+                                        i.confirm_url = Some(url.to_owned());
+                                    }
+                                });
+                            }
+                            body_col = body_col.child(p);
+                        }
                     }
                 }
             }
@@ -6337,6 +6500,8 @@ impl Style {
                 RichMedia::Poll {
                     question,
                     options,
+                    chosen_options,
+                    allows_multiple,
                     total_voters,
                     is_closed,
                 } => {
@@ -6345,17 +6510,63 @@ impl Style {
                             .wrap_anywhere()
                             .shrink(),
                     );
-                    for (opt, count, pct) in options {
-                        card = card.child(
-                            self.copy(
-                                format!("• {} — {}% ({})", plain_name(opt), pct, count),
-                                13.0,
-                                400.0,
-                                self.muted,
-                            )
-                            .wrap_anywhere()
-                            .shrink(),
+                    for (opt_idx, (opt, count, pct)) in options.iter().enumerate() {
+                        let chosen = chosen_options.contains(&opt_idx);
+                        let label = format!(
+                            "{} {} — {}% ({})",
+                            if chosen { "✓" } else { "○" },
+                            plain_name(opt),
+                            pct,
+                            count
                         );
+                        let mut opt_row = row()
+                            .key(format!("poll-opt-{chat}-{id}-{opt_idx}"))
+                            .w_full()
+                            .px(8.0)
+                            .py(5.0)
+                            .radius(6.0)
+                            .fill(if chosen {
+                                Color::srgb(self.selected)
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .child(
+                                self.copy(
+                                    label.clone(),
+                                    13.0,
+                                    if chosen { 600.0 } else { 400.0 },
+                                    if chosen { self.teal } else { self.muted },
+                                )
+                                .wrap_anywhere()
+                                .shrink(),
+                            );
+                        if !*is_closed {
+                            let mut next_ids: Vec<i32> = if *allows_multiple {
+                                chosen_options.iter().map(|&x| x as i32).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            if chosen {
+                                next_ids.retain(|&x| x != opt_idx as i32);
+                            } else {
+                                next_ids.push(opt_idx as i32);
+                            }
+                            opt_row = opt_row
+                                .role("button")
+                                .label(label)
+                                .focusable(true)
+                                .press_on_return()
+                                .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                                .hover(Color::srgb(self.teal).alpha(0.08))
+                                .on_press(move |s: &mut Login| {
+                                    s.request(Request::VotePoll {
+                                        chat,
+                                        message_id: id,
+                                        option_ids: next_ids.clone(),
+                                    });
+                                });
+                        }
+                        card = card.child(opt_row);
                     }
                     let footer = if *is_closed {
                         format!("Poll closed · {total_voters} votes")

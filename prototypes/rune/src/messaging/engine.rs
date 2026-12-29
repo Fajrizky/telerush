@@ -1,6 +1,7 @@
 use super::{
-    Chat, ChatKind, ConnectionState, ContactHit, ForumTopic, Message, PinnedMessage, Reaction,
-    ReplyInfo, Request, RichMedia, SearchHit, Snapshot, media, notifications::Alerts,
+    Chat, ChatKind, ConnectionState, ContactHit, EntityKind, ForumTopic, Message, PinnedMessage,
+    Reaction, ReplyInfo, Request, RichMedia, SearchHit, Snapshot, TextEntity, media,
+    notifications::Alerts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -174,9 +175,15 @@ fn parse_rich_media(content: &Value) -> Option<RichMedia> {
             } else {
                 question
             };
-            let options = list(&poll["options"])
+            let raw_opts = list(&poll["options"]);
+            let mut chosen_options = Vec::new();
+            let options = raw_opts
                 .iter()
-                .map(|o| {
+                .enumerate()
+                .map(|(idx, o)| {
+                    if o["is_chosen"] == true {
+                        chosen_options.push(idx);
+                    }
                     let txt = string(&o["text"]["text"]);
                     let txt = if txt.is_empty() {
                         string(&o["text"])
@@ -188,9 +195,12 @@ fn parse_rich_media(content: &Value) -> Option<RichMedia> {
                     (txt.into(), votes, pct)
                 })
                 .collect();
+            let allows_multiple = poll["type"]["allow_multiple_answers"] == true;
             Some(RichMedia::Poll {
                 question: question.into(),
                 options,
+                chosen_options,
+                allows_multiple,
                 total_voters: number(&poll["total_voter_count"]).max(0) as u32,
                 is_closed: poll["is_closed"] == true,
             })
@@ -211,6 +221,134 @@ fn parse_rich_media(content: &Value) -> Option<RichMedia> {
         }),
         _ => None,
     }
+}
+
+fn utf16_to_utf8_offset(s: &str, u16_pos: usize) -> Option<usize> {
+    let mut u16_acc = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_acc == u16_pos {
+            return Some(byte_idx);
+        }
+        u16_acc += ch.len_utf16();
+        if u16_acc > u16_pos {
+            return None;
+        }
+    }
+    (u16_acc == u16_pos).then_some(s.len())
+}
+
+fn formatted_text_value(content: &Value) -> &Value {
+    match kind(content) {
+        "messageText" => &content["text"],
+        _ => &content["caption"],
+    }
+}
+
+fn parse_entities(content: &Value) -> Vec<TextEntity> {
+    let formatted = formatted_text_value(content);
+    let body = string(&formatted["text"]);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    list(&formatted["entities"])
+        .iter()
+        .filter_map(|e| {
+            let off = usize::try_from(number(&e["offset"])).ok()?;
+            let len = usize::try_from(number(&e["length"])).ok()?;
+            if len == 0 {
+                return None;
+            }
+            let start = utf16_to_utf8_offset(body, off)?;
+            let end = utf16_to_utf8_offset(body, off.checked_add(len)?)?;
+            if end <= start {
+                return None;
+            }
+            let ty = &e["type"];
+            let kind = match kind(ty) {
+                "textEntityTypeBold" => EntityKind::Bold,
+                "textEntityTypeItalic" => EntityKind::Italic,
+                "textEntityTypeCode" => EntityKind::Code,
+                "textEntityTypePre" | "textEntityTypePreCode" => EntityKind::Pre,
+                "textEntityTypeSpoiler" => EntityKind::Spoiler,
+                "textEntityTypeUrl" => EntityKind::Url,
+                "textEntityTypeTextUrl" => {
+                    let url = string(&ty["url"]);
+                    if url.is_empty() {
+                        return None;
+                    }
+                    EntityKind::TextUrl(url.into())
+                }
+                "textEntityTypeMention" => EntityKind::Mention,
+                _ => return None,
+            };
+            Some(TextEntity {
+                offset: start,
+                length: end - start,
+                kind,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn build_formatted_text(input: &str) -> Value {
+    let mut out = String::with_capacity(input.len());
+    let mut entities: Vec<Value> = Vec::new();
+    let mut rest = input;
+    let mut u16_pos = 0usize;
+
+    let push_entity = |entities: &mut Vec<Value>, ty: &str, offset: usize, len: usize| {
+        if len > 0 {
+            entities.push(json!({
+                "@type":"textEntity",
+                "offset":offset,
+                "length":len,
+                "type":{"@type":ty}
+            }));
+        }
+    };
+
+    while !rest.is_empty() {
+        let matched = if let Some(after) = rest.strip_prefix("```") {
+            after.find("```").map(|end| {
+                let inner = &after[..end];
+                ("textEntityTypePre", inner, &after[end + 3..])
+            })
+        } else if let Some(after) = rest.strip_prefix("**") {
+            after
+                .find("**")
+                .filter(|&end| end > 0)
+                .map(|end| ("textEntityTypeBold", &after[..end], &after[end + 2..]))
+        } else if let Some(after) = rest.strip_prefix('`') {
+            after
+                .find('`')
+                .filter(|&end| end > 0)
+                .map(|end| ("textEntityTypeCode", &after[..end], &after[end + 1..]))
+        } else if let Some(after) = rest.strip_prefix('*') {
+            after
+                .find('*')
+                .filter(|&end| end > 0)
+                .map(|end| ("textEntityTypeItalic", &after[..end], &after[end + 1..]))
+        } else {
+            None
+        };
+        if let Some((ty, inner, next_rest)) = matched {
+            let len_u16: usize = inner.chars().map(char::len_utf16).sum();
+            out.push_str(inner);
+            push_entity(&mut entities, ty, u16_pos, len_u16);
+            u16_pos += len_u16;
+            rest = next_rest;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            u16_pos += ch.len_utf16();
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+
+    json!({
+        "@type":"formattedText",
+        "text":out,
+        "entities":entities
+    })
 }
 
 fn parse_reactions(interaction_info: &Value) -> Vec<Reaction> {
@@ -264,6 +402,7 @@ impl Entry {
                 pending: state == "messageSendingStatePending",
                 failed: state == "messageSendingStateFailed",
                 text: text(&v["content"]).into(),
+                entities: parse_entities(&v["content"]),
                 reactions: parse_reactions(&v["interaction_info"]),
                 rich_media: parse_rich_media(&v["content"]),
                 attachment: savable.then(|| media::attachment(v)).flatten(),
@@ -278,6 +417,7 @@ impl Entry {
 
     fn edit(&mut self, content: &Value) {
         self.row.text = text(content).into();
+        self.row.entities = parse_entities(content);
         self.row.rich_media = parse_rich_media(content);
         self.row.attachment = if self.savable {
             media::attachment(&json!({"@type":"message", "can_be_saved":true, "content":content}))
@@ -769,10 +909,14 @@ impl Engine {
                 } else if text.trim().is_empty() || text.chars().count() > 4096 {
                     self.warn("Enter a message of up to 4096 characters.");
                 } else {
-                    self.send(chat, json!({
-                        "@type":"inputMessageText","text":{"@type":"formattedText","text":text,"entities":[]},
-                        "clear_draft":false
-                    }));
+                    self.send(
+                        chat,
+                        json!({
+                            "@type":"inputMessageText",
+                            "text":build_formatted_text(&text),
+                            "clear_draft":false
+                        }),
+                    );
                 }
             }
             Request::Reply {
@@ -788,7 +932,8 @@ impl Engine {
                     self.send_with_reply(
                         chat,
                         json!({
-                            "@type":"inputMessageText","text":{"@type":"formattedText","text":text,"entities":[]},
+                            "@type":"inputMessageText",
+                            "text":build_formatted_text(&text),
                             "clear_draft":false
                         }),
                         Some(reply_to),
@@ -818,7 +963,7 @@ impl Engine {
                             "message_id":message,
                             "input_message_content":{
                                 "@type":"inputMessageText",
-                                "text":{"@type":"formattedText","text":text,"entities":[]},
+                                "text":build_formatted_text(&text),
                                 "clear_draft":false
                             }
                         }),
@@ -1010,6 +1155,48 @@ impl Engine {
                         json!({
                             "@type":"viewMessages","chat_id":chat,"message_ids":chunk,
                             "source":{"@type":"messageSourceChatHistory"},"force_read":false
+                        }),
+                    );
+                }
+            }
+            Request::VotePoll {
+                chat,
+                message_id,
+                option_ids,
+            } if self.target(chat).is_some() && message_id > 0 => {
+                self.queue(
+                    "vote",
+                    json!({
+                        "@type":"setPollAnswer",
+                        "chat_id":chat,
+                        "message_id":message_id,
+                        "option_ids":option_ids
+                    }),
+                );
+            }
+            Request::PinMessage {
+                chat,
+                message_id,
+                pin,
+            } if self.target(chat).is_some() && message_id > 0 => {
+                if pin {
+                    self.queue(
+                        "pin_msg",
+                        json!({
+                            "@type":"pinChatMessage",
+                            "chat_id":chat,
+                            "message_id":message_id,
+                            "disable_notification":true,
+                            "only_for_self":false
+                        }),
+                    );
+                } else {
+                    self.queue(
+                        "unpin_msg",
+                        json!({
+                            "@type":"unpinChatMessage",
+                            "chat_id":chat,
+                            "message_id":message_id
                         }),
                     );
                 }
