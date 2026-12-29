@@ -791,3 +791,49 @@ fn connection_state_and_user_status_updates_propagate() {
     assert!(!s2.chats[0].online);
     assert_eq!(s2.chats[0].status.as_ref(), "Last seen recently");
 }
+
+#[test]
+fn search_contacts_public_chat_open_user_and_join_leave() {
+    let mut e = Engine::default();
+    e.update(&json!({"@type":"updateUser","user":{"id":42,"first_name":"Budi","last_name":"S"}}));
+    e.request(Request::SearchContacts("@telerush_news".into()));
+    let reqs = e.take_requests();
+    let contacts = reqs.iter().find(|r| kind(r) == "searchContacts").unwrap();
+    let pubchat = reqs.iter().find(|r| kind(r) == "searchPublicChat").unwrap();
+    assert_eq!(pubchat["username"], "telerush_news");
+
+    e.update(&json!({"@type":"users","@extra":contacts["@extra"],"user_ids":[42]}));
+    e.update(&json!({
+        "@type":"chat","@extra":pubchat["@extra"],
+        "id":99,"title":"TeleRush News",
+        "type":{"@type":"chatTypeSupergroup","supergroup_id":5,"is_channel":true,"username":"telerush_news"},
+        "positions":[]
+    }));
+    let s = e.snapshot().unwrap();
+    assert!(!s.searching_contacts);
+    assert_eq!(s.contact_results.len(), 2);
+    assert_eq!(s.contact_results[0].chat_id, 99);
+    assert_eq!(s.contact_results[1].user_id, 42);
+    assert_eq!(s.contact_results[1].title.as_ref(), "Budi S");
+
+    e.request(Request::OpenUser(42));
+    let open_user = take(&mut e, "createPrivateChat");
+    assert_eq!(open_user["user_id"], 42);
+    e.update(&json!({
+        "@type":"chat","@extra":open_user["@extra"],
+        "id":420,"title":"Budi S",
+        "type":{"@type":"chatTypePrivate","user_id":42},
+        "positions":[{"list":{"@type":"chatListMain"},"order":"10"}]
+    }));
+    assert_eq!(e.active, Some(420));
+
+    e.request(Request::LeaveChat(99));
+    let leave = take(&mut e, "leaveChat");
+    assert_eq!(leave["chat_id"], 99);
+    assert!(e.chats[&99].row.not_joined);
+
+    e.request(Request::JoinChat(99));
+    let join = take(&mut e, "joinChat");
+    assert_eq!(join["chat_id"], 99);
+    assert!(!e.chats[&99].row.not_joined);
+}

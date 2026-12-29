@@ -1,6 +1,6 @@
 use super::{
-    Chat, ChatKind, ConnectionState, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo,
-    Request, RichMedia, SearchHit, Snapshot, media, notifications::Alerts,
+    Chat, ChatKind, ConnectionState, ContactHit, ForumTopic, Message, PinnedMessage, Reaction,
+    ReplyInfo, Request, RichMedia, SearchHit, Snapshot, media, notifications::Alerts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -299,6 +299,9 @@ pub(crate) struct Engine {
     jump_target: Option<i64>,
     global_search_req: Option<String>,
     global_search_results: Vec<SearchHit>,
+    contact_req: Option<String>,
+    pubchat_req: Option<String>,
+    contact_results: Vec<ContactHit>,
     messages: BTreeMap<i64, Entry>,
     history: Option<History>,
     older: bool,
@@ -929,6 +932,64 @@ impl Engine {
                 self.global_search_results.clear();
                 self.dirty = true;
             }
+            Request::SearchContacts(query) => {
+                let trimmed = query.trim();
+                self.contact_results.clear();
+                self.contact_req = None;
+                self.pubchat_req = None;
+                if !trimmed.is_empty() {
+                    let tag = self.queue(
+                        "contacts",
+                        json!({"@type":"searchContacts","query":trimmed,"limit":20}),
+                    );
+                    self.contact_req = Some(tag);
+                    let username = trimmed.trim_start_matches('@');
+                    if username.len() >= 4
+                        && username
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        let ptag = self.queue(
+                            "pubchat",
+                            json!({"@type":"searchPublicChat","username":username}),
+                        );
+                        self.pubchat_req = Some(ptag);
+                    }
+                }
+                self.dirty = true;
+            }
+            Request::ClearContactSearch => {
+                self.contact_req = None;
+                self.pubchat_req = None;
+                self.contact_results.clear();
+                self.dirty = true;
+            }
+            Request::OpenUser(user_id) if user_id != 0 => {
+                self.queue(
+                    "openuser",
+                    json!({"@type":"createPrivateChat","user_id":user_id,"force":false}),
+                );
+            }
+            Request::JoinChat(chat) if self.chats.contains_key(&chat) => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    c.row.not_joined = false;
+                    if c.order == 0 {
+                        c.order = 1;
+                    }
+                }
+                self.queue("join", json!({"@type":"joinChat","chat_id":chat}));
+                self.dirty = true;
+            }
+            Request::LeaveChat(chat) if self.chats.contains_key(&chat) => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    c.row.not_joined = true;
+                }
+                if self.active == Some(chat) {
+                    self.close();
+                }
+                self.queue("leave", json!({"@type":"leaveChat","chat_id":chat}));
+                self.dirty = true;
+            }
             Request::Notifications(enabled) => {
                 if let Err(note) = self.alerts.set_enabled(enabled) {
                     self.warn(note);
@@ -1236,6 +1297,74 @@ impl Engine {
                 }
             }
             self.dirty = true;
+        } else if self.contact_req.as_deref() == Some(tag) {
+            self.contact_req = None;
+            if kind(v) == "users" {
+                for raw_id in list(&v["user_ids"]) {
+                    let user_id = number(raw_id);
+                    if user_id == 0 || self.contact_results.iter().any(|h| h.user_id == user_id) {
+                        continue;
+                    }
+                    let title = self
+                        .users
+                        .get(&user_id)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("User {user_id}").into());
+                    self.contact_results.push(ContactHit {
+                        chat_id: 0,
+                        user_id,
+                        title,
+                        username: Arc::default(),
+                        is_channel: false,
+                    });
+                }
+            }
+            self.dirty = true;
+        } else if self.pubchat_req.as_deref() == Some(tag) {
+            self.pubchat_req = None;
+            if kind(v) == "chat" {
+                let chat_id = number(&v["id"]);
+                if chat_id != 0 {
+                    self.add_chat(v);
+                    if let Some(c) = self.chats.get_mut(&chat_id)
+                        && c.order == 0
+                    {
+                        c.order = 1;
+                    }
+                    let title = string(&v["title"]).into();
+                    let is_channel = v["type"]["is_channel"] == true;
+                    let username = string(&v["type"]["username"]).into();
+                    if !self.contact_results.iter().any(|h| h.chat_id == chat_id) {
+                        self.contact_results.insert(
+                            0,
+                            ContactHit {
+                                chat_id,
+                                user_id: 0,
+                                title,
+                                username,
+                                is_channel,
+                            },
+                        );
+                    }
+                }
+            }
+            self.dirty = true;
+        } else if tag.starts_with("msg:openuser:") {
+            if kind(v) == "chat" {
+                let chat_id = number(&v["id"]);
+                if chat_id != 0 {
+                    self.add_chat(v);
+                    if let Some(c) = self.chats.get_mut(&chat_id)
+                        && c.order == 0
+                    {
+                        c.order = 1;
+                    }
+                    self.request(Request::Open(chat_id));
+                }
+            } else if kind(v) == "error" {
+                self.warn("Could not open chat with this user.");
+            }
         } else if self.global_search_req.as_deref() == Some(tag) {
             self.global_search_req = None;
             self.global_search_results.clear();
@@ -1716,6 +1845,8 @@ impl Engine {
             jump_target: self.jump_target,
             global_search_results: self.global_search_results.clone(),
             searching_global: self.global_search_req.is_some(),
+            contact_results: self.contact_results.clone(),
+            searching_contacts: self.contact_req.is_some() || self.pubchat_req.is_some(),
             messages,
             loading_chats: self.loading.is_some(),
             loading_history: self.history.is_some(),

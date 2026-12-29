@@ -17,8 +17,9 @@ use std::{
 use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
-    Attachment, Chat, ChatKind, ConnectionState, ForumTopic, Message, Preview, ReplyInfo, Request,
-    RichMedia, Snapshot, Transfer, is_safe_download_path, load_image_preview, read_text_preview,
+    Attachment, Chat, ChatKind, ConnectionState, ContactHit, ForumTopic, Message, Preview,
+    ReplyInfo, Request, RichMedia, Snapshot, Transfer, is_safe_download_path, load_image_preview,
+    read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +104,9 @@ pub(super) struct Inbox {
     replying_to: Option<(i64, ReplyInfo)>,
     forwarding: Option<(i64, i64, Arc<str>)>,
     global_search_open: bool,
+    new_chat_open: bool,
+    new_chat_query: TextEdit,
+    confirm_leave: Option<i64>,
     confirm_url: Option<String>,
     info_open: bool,
     viewer_copied: bool,
@@ -724,6 +728,7 @@ impl Login {
         i.editing_message = None;
         i.deleting_message = None;
         i.replying_to = None;
+        i.confirm_leave = None;
         i.confirm_url = None;
         i.info_open = false;
         i.choosing = None;
@@ -4007,6 +4012,78 @@ mod tests {
         );
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
+
+    #[test]
+    fn new_chat_panel_and_join_leave_actions() {
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
+        rt.click("new-chat-btn");
+        frame(&mut rt);
+        assert!(rt.find("new-chat-panel").is_some());
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.contact_results = vec![ContactHit {
+                    chat_id: 0,
+                    user_id: 77,
+                    title: "Alice".into(),
+                    username: "alice".into(),
+                    is_channel: false,
+                }];
+            }
+        });
+        frame(&mut rt);
+        rt.click("contact-hit-0-77");
+        frame(&mut rt);
+        assert!(rt.find("new-chat-panel").is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::ClearContactSearch))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::OpenUser(77)))
+        ));
+
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.chats[0].kind = ChatKind::Group;
+                i.snapshot.chats[0].not_joined = true;
+            }
+        });
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.chats[0].kind = ChatKind::Group;
+                i.snapshot.chats[0].not_joined = true;
+            }
+        });
+        frame(&mut rt);
+        rt.click("join-chat-btn");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::JoinChat(1)))
+        ));
+
+        rt.click("Info");
+        frame(&mut rt);
+        rt.click("leave-chat-btn");
+        frame(&mut rt);
+        rt.click("confirm-leave-btn");
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Close))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::LeaveChat(1)))
+        ));
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
 }
 
 impl Inbox {
@@ -4823,6 +4900,23 @@ impl Style {
                     .shrink()
                     .truncate(),
             )
+            .child(self.button_with_key("new-chat-btn", "New", true, |s, tx| {
+                let closing = if let Step::Ready(i) = &mut s.step {
+                    i.new_chat_open = !i.new_chat_open;
+                    if i.new_chat_open {
+                        tx.focus_when_shown("new-chat-input", true);
+                        false
+                    } else {
+                        i.new_chat_query.text.clear();
+                        true
+                    }
+                } else {
+                    false
+                };
+                if closing {
+                    s.request(Request::ClearContactSearch);
+                }
+            }))
             .child(self.icon_button(
                 "Sort chats",
                 inbox.sort.label(),
@@ -4919,6 +5013,106 @@ impl Style {
                             .live_region(LiveRegion::Polite),
                     ),
             );
+        }
+        if inbox.new_chat_open {
+            let mut panel = col()
+                .key("new-chat-panel")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(6.0)
+                .fill(Color::srgb(self.paper))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text_input(
+                                &inbox.new_chat_query,
+                                TextStyle::new(14.0 * self.scale, 400.0).lh(19.0 * self.scale),
+                            )
+                            .key("new-chat-input")
+                            .label("Search contacts or @username")
+                            .placeholder("Name or @username", Color::srgb(self.muted))
+                            .single_line()
+                            .grow(1.0)
+                            .shrink()
+                            .color(Color::srgb(self.ink))
+                            .on_edit_opt(|s: &mut Login| match &mut s.step {
+                                Step::Ready(i) => Some(&mut i.new_chat_query),
+                                _ => None,
+                            })
+                            .on_submit(|s: &mut Login, _| {
+                                if let Some(q) =
+                                    s.inbox().map(|i| i.new_chat_query.text.trim().to_owned())
+                                    && !q.is_empty()
+                                {
+                                    s.request(Request::SearchContacts(q));
+                                }
+                            }),
+                        )
+                        .child(
+                            self.button_with_key("new-chat-cancel", "Close", true, |s, _| {
+                                if let Step::Ready(i) = &mut s.step {
+                                    i.new_chat_open = false;
+                                    i.new_chat_query.text.clear();
+                                }
+                                s.request(Request::ClearContactSearch);
+                            }),
+                        ),
+                );
+            if snapshot.searching_contacts {
+                panel = panel.child(self.hint("Searching contacts…").key("contact-status"));
+            } else if snapshot.contact_results.is_empty() {
+                panel = panel.child(
+                    self.hint("Type a contact name or @username and press Enter.")
+                        .key("contact-status"),
+                );
+            } else {
+                for hit in &snapshot.contact_results {
+                    let chat_id = hit.chat_id;
+                    let user_id = hit.user_id;
+                    let label = if hit.username.is_empty() {
+                        plain_name(&hit.title)
+                    } else {
+                        format!(
+                            "{} (@{})",
+                            plain_name(&hit.title),
+                            plain_name(&hit.username)
+                        )
+                    };
+                    panel = panel.child(
+                        row()
+                            .key(format!("contact-hit-{chat_id}-{user_id}"))
+                            .role("button")
+                            .label(label.clone())
+                            .w_full()
+                            .min_h(36.0)
+                            .px(10.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(Color::srgb(self.side))
+                            .focusable(true)
+                            .press_on_return()
+                            .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                            .on_press(move |s: &mut Login, tx: &mut Tx| {
+                                if let Step::Ready(i) = &mut s.step {
+                                    i.new_chat_open = false;
+                                    i.new_chat_query.text.clear();
+                                }
+                                s.request(Request::ClearContactSearch);
+                                if chat_id != 0 {
+                                    s.select(Some(chat_id), tx);
+                                } else {
+                                    s.request(Request::OpenUser(user_id));
+                                }
+                            })
+                            .child(self.copy(label, 13.0, 500.0, self.ink).truncate()),
+                    );
+                }
+            }
+            list_col = list_col.child(panel).child(self.hline());
         }
         if !inbox.account_open {
             list_col = list_col.child(search_row);
@@ -6500,6 +6694,23 @@ impl Style {
                 move |s, _| s.pick(id),
             ));
         }
+        if c.not_joined {
+            return composer.child(
+                row()
+                    .key("join-chat-bar")
+                    .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(self.hint("Join this chat to participate.").grow(1.0))
+                    .child(
+                        self.button_with_key("join-chat-btn", "Join", true, move |s, _| {
+                            s.request(Request::JoinChat(id));
+                        }),
+                    ),
+            );
+        }
         let closed_topic = i.snapshot.active_topic.is_some_and(|tid| {
             i.snapshot
                 .topics
@@ -6889,6 +7100,67 @@ impl Style {
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ");
+        let mut info_actions = row()
+            .gap(8.0)
+            .flex_wrap()
+            .child(self.button_with_key(
+                "Info pin",
+                if is_pinned { "Unpin" } else { "Pin" },
+                true,
+                move |s, _| {
+                    if let Step::Ready(i) = &mut s.step
+                        && !i.pinned.remove(&id)
+                    {
+                        i.pinned.insert(id);
+                    }
+                },
+            ))
+            .child(self.button_with_key("Info find", "Find", true, |s, tx| {
+                if let Step::Ready(i) = &mut s.step {
+                    i.info_open = false;
+                    i.find_open = true;
+                    tx.focus_when_shown("find-in-chat", true);
+                }
+            }));
+        if matches!(
+            c.kind,
+            ChatKind::Group | ChatKind::Forum | ChatKind::Channel
+        ) {
+            if i.confirm_leave == Some(id) {
+                info_actions = info_actions
+                    .child(self.button_with_key(
+                        "confirm-leave-btn",
+                        "Confirm leave",
+                        true,
+                        move |s, tx| {
+                            if let Step::Ready(i) = &mut s.step {
+                                i.confirm_leave = None;
+                                i.info_open = false;
+                            }
+                            s.select(None, tx);
+                            s.request(Request::LeaveChat(id));
+                        },
+                    ))
+                    .child(
+                        self.button_with_key("cancel-leave-btn", "Cancel", true, |s, _| {
+                            if let Step::Ready(i) = &mut s.step {
+                                i.confirm_leave = None;
+                            }
+                        }),
+                    );
+            } else {
+                info_actions = info_actions.child(self.button_with_key(
+                    "leave-chat-btn",
+                    "Leave chat",
+                    true,
+                    move |s, _| {
+                        if let Step::Ready(i) = &mut s.step {
+                            i.confirm_leave = Some(id);
+                        }
+                    },
+                ));
+            }
+        }
         let mut body = col()
             .key("info-body")
             .w_full()
@@ -6901,30 +7173,7 @@ impl Style {
                     .wrap(),
             )
             .child(self.copy(status_line, 13.0, 400.0, self.muted).wrap())
-            .child(
-                row()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(self.button_with_key(
-                        "Info pin",
-                        if is_pinned { "Unpin" } else { "Pin" },
-                        true,
-                        move |s, _| {
-                            if let Step::Ready(i) = &mut s.step
-                                && !i.pinned.remove(&id)
-                            {
-                                i.pinned.insert(id);
-                            }
-                        },
-                    ))
-                    .child(self.button_with_key("Info find", "Find", true, |s, tx| {
-                        if let Step::Ready(i) = &mut s.step {
-                            i.info_open = false;
-                            i.find_open = true;
-                            tx.focus_when_shown("find-in-chat", true);
-                        }
-                    })),
-            )
+            .child(info_actions)
             .child(self.hline())
             .child(self.copy("Shared files", 14.0, 600.0, self.ink));
         let mut shared_count = 0usize;

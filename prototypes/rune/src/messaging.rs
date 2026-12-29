@@ -67,6 +67,11 @@ pub enum Request {
     },
     GlobalSearch(String),
     ClearGlobalSearch,
+    SearchContacts(String),
+    ClearContactSearch,
+    OpenUser(i64),
+    JoinChat(i64),
+    LeaveChat(i64),
     Typing(i64),
     Read {
         chat: i64,
@@ -133,6 +138,15 @@ pub struct SearchHit {
     pub date: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContactHit {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub title: Arc<str>,
+    pub username: Arc<str>,
+    pub is_channel: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ConnectionState {
     #[default]
@@ -167,6 +181,8 @@ pub struct Snapshot {
     pub jump_target: Option<i64>,
     pub global_search_results: Vec<SearchHit>,
     pub searching_global: bool,
+    pub contact_results: Vec<ContactHit>,
+    pub searching_contacts: bool,
     pub messages: Vec<Message>,
     pub loading_chats: bool,
     pub loading_history: bool,
@@ -198,6 +214,7 @@ pub struct Chat {
     pub typing: bool,
     pub status: Arc<str>,
     pub online: bool,
+    pub not_joined: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
