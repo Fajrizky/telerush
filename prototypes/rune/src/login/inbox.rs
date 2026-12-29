@@ -1,7 +1,7 @@
 use super::*;
 use rune::{
-    Link, LinkPaint, LiveRegion, MaintainVisibleContentPosition, PopupItem, PopupMenu,
-    ScrollAnchor, Span, auto_grow, rich,
+    Link, LinkPaint, LiveRegion, MaintainVisibleContentPosition, Pixels, PopupItem, PopupMenu,
+    ScrollAnchor, Span, SurfaceFit, auto_grow, rich,
 };
 use std::{
     cell::Cell,
@@ -18,7 +18,7 @@ use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
     Attachment, Chat, ChatKind, ForumTopic, Message, Preview, ReplyInfo, Request, Snapshot,
-    Transfer, is_safe_download_path, read_text_preview,
+    Transfer, is_safe_download_path, load_image_preview, read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,6 +111,9 @@ pub(super) struct Inbox {
     diagnostics: Diagnostics,
     diagnostics_status: Option<&'static str>,
     viewing_attachment: Option<AttachmentView>,
+    thumbnails: HashMap<PathBuf, (u32, u32, Pixels)>,
+    #[cfg_attr(test, allow(dead_code))]
+    thumb_pending: HashSet<PathBuf>,
     narrow: Cell<bool>,
     drafts: HashMap<i64, TextEdit>,
     topic_drafts: HashMap<(i64, i64), TextEdit>,
@@ -1371,6 +1374,59 @@ impl Login {
         self.spawn_diagnostics_refresh();
     }
 
+    pub(super) fn queue_photo_thumbnails(&mut self) {
+        #[cfg(not(test))]
+        {
+            let Some(handle) = self.picker.clone() else {
+                return;
+            };
+            let Step::Ready(i) = &mut self.step else {
+                return;
+            };
+            let mut to_load = Vec::new();
+            for m in &i.snapshot.messages {
+                if i.thumbnails.len() + i.thumb_pending.len() + to_load.len() >= 64 {
+                    break;
+                }
+                let Some(a) = &m.attachment else {
+                    continue;
+                };
+                let is_img = a.label.as_ref() == "Photo"
+                    || a.mime_type
+                        .as_deref()
+                        .is_some_and(|mt| mt.starts_with("image/"));
+                if !is_img {
+                    continue;
+                }
+                let Some(path) = a.saved_path.as_ref().or(a.local_path.as_ref()) else {
+                    continue;
+                };
+                if i.thumbnails.contains_key(path) || i.thumb_pending.contains(path) {
+                    continue;
+                }
+                i.thumb_pending.insert(path.clone());
+                to_load.push(path.clone());
+            }
+            for path in to_load {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    let loaded = load_image_preview(&path, 320);
+                    handle.update(move |s, _| {
+                        if let Step::Ready(i) = &mut s.step {
+                            i.thumb_pending.remove(&path);
+                            if let Some((w, h, rgba)) = loaded
+                                && i.thumbnails.len() < 64
+                            {
+                                i.thumbnails
+                                    .insert(path, (w, h, Pixels::from_rgba(w, h, rgba)));
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
+
     fn open_viewer(&mut self, chat: i64, message_id: i64, tx: &mut Tx) {
         let Step::Ready(i) = &mut self.step else {
             return;
@@ -1384,7 +1440,21 @@ impl Login {
         let Some(file) = &m.attachment else {
             return;
         };
-        let preview = match &file.saved_path {
+        let is_image = file.label.as_ref() == "Photo"
+            || file
+                .mime_type
+                .as_deref()
+                .is_some_and(|mt| mt.starts_with("image/"));
+        let source_path = file.saved_path.as_ref().or(file.local_path.as_ref());
+        let preview = match source_path {
+            Some(path) if is_image => match load_image_preview(path, 800) {
+                Some((width, height, rgba)) => Preview::Image {
+                    width,
+                    height,
+                    rgba,
+                },
+                None => Preview::Unreadable,
+            },
             Some(path) => read_text_preview(path),
             None => Preview::Unreadable,
         };
@@ -1395,7 +1465,7 @@ impl Login {
             mime_type: file.mime_type.clone(),
             size: file.size,
             dimensions: file.dimensions,
-            saved_path: file.saved_path.clone(),
+            saved_path: file.saved_path.clone().or_else(|| file.local_path.clone()),
             preview,
         });
         i.viewer_copied = false;
@@ -1559,6 +1629,7 @@ mod tests {
                     size: 42,
                     status: Transfer::Available,
                     saved_path: None,
+                    local_path: None,
                 }),
                 ..Message::default()
             });
@@ -2683,6 +2754,7 @@ mod tests {
                         size: 27,
                         status: Transfer::Saved,
                         saved_path: Some(txt_clone),
+                        local_path: None,
                     }),
                     ..Message::default()
                 }],
@@ -3539,6 +3611,62 @@ mod tests {
             Some(11)
         );
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
+
+    #[test]
+    fn photo_thumbnail_and_image_viewer_render_safely() {
+        let dir =
+            std::env::temp_dir().join(format!("telerush-img-test-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let bmp_path = dir.join("tiny.bmp");
+        let mut bmp = vec![0u8; 54 + 8];
+        let bmp_len = bmp.len() as u32;
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&bmp_len.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[54..57].copy_from_slice(&[0, 128, 0]);
+        bmp[57..60].copy_from_slice(&[0, 128, 255]);
+        std::fs::write(&bmp_path, &bmp).unwrap();
+        let bmp_path = std::fs::canonicalize(&bmp_path).unwrap();
+
+        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        let path_clone = bmp_path.clone();
+        let path_for_thumb = bmp_path.clone();
+        rt.update(move |s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                if let Some((w, h, rgba)) = load_image_preview(&path_for_thumb, 320) {
+                    i.thumbnails.insert(
+                        path_for_thumb.clone(),
+                        (w, h, Pixels::from_rgba(w, h, rgba)),
+                    );
+                }
+                i.snapshot.messages[0].attachment = Some(Attachment {
+                    label: "Photo".into(),
+                    file_name: Some("tiny.bmp".into()),
+                    mime_type: Some("image/bmp".into()),
+                    dimensions: Some((2, 1)),
+                    file_id: 99,
+                    size: bmp.len() as u64,
+                    status: Transfer::Saved,
+                    saved_path: Some(path_clone.clone()),
+                    local_path: Some(path_clone),
+                });
+            }
+        });
+        frame(&mut rt);
+        assert!(rt.find("photo-thumb").is_some());
+        rt.click("photo-thumb");
+        frame(&mut rt);
+        assert!(rt.find("viewer-image").is_some());
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -5127,6 +5255,7 @@ impl Style {
         active_match: Option<i64>,
         selected_message: Option<i64>,
         copied: bool,
+        thumb: Option<&(u32, u32, Pixels)>,
     ) -> El {
         let m = &messages[n];
         let id = m.id;
@@ -5338,6 +5467,34 @@ impl Style {
             item = item.child(body_col);
         }
         if let Some(file) = &m.attachment {
+            if let Some((tw, th, pixels)) = thumb {
+                let max_w = 260.0 * self.scale;
+                let max_h = 220.0 * self.scale;
+                let ratio = (max_w / (*tw).max(1) as f32)
+                    .min(max_h / (*th).max(1) as f32)
+                    .min(1.0);
+                let disp_w = ((*tw as f32) * ratio).max(48.0);
+                let disp_h = ((*th as f32) * ratio).max(36.0);
+                item = item.child(
+                    row()
+                        .key("photo-thumb")
+                        .role("button")
+                        .label("Open image preview")
+                        .radius(8.0)
+                        .border(1.0, Color::srgb(self.divider))
+                        .fill(Color::srgb(self.paper))
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                        .on_press(move |s: &mut Login, tx: &mut Tx| s.open_viewer(chat, id, tx))
+                        .child(
+                            row()
+                                .size(disp_w, disp_h)
+                                .pixels_fit(pixels, SurfaceFit::Fit)
+                                .label("Photo thumbnail"),
+                        ),
+                );
+            }
             item = item.child(
                 self.copy(attachment_summary(file), 13.0, 400.0, self.muted)
                     .key("file")
@@ -6005,6 +6162,33 @@ impl Style {
                 if *truncated {
                     body = body.child(self.hint("Preview truncated to first 16 KiB."));
                 }
+            }
+            Preview::Image {
+                width,
+                height,
+                rgba,
+            } => {
+                let px = Pixels::from_rgba(*width, *height, rgba.clone());
+                let max_w = 560.0 * self.scale;
+                let max_h = 420.0 * self.scale;
+                let ratio = (max_w / (*width).max(1) as f32)
+                    .min(max_h / (*height).max(1) as f32)
+                    .min(1.0);
+                let disp_w = ((*width as f32) * ratio).max(48.0);
+                let disp_h = ((*height as f32) * ratio).max(48.0);
+                body = body.child(
+                    row()
+                        .key("viewer-image")
+                        .radius(10.0)
+                        .border(1.0, Color::srgb(self.divider))
+                        .fill(Color::srgb(self.side))
+                        .child(
+                            row()
+                                .size(disp_w, disp_h)
+                                .pixels_fit(&px, SurfaceFit::Fit)
+                                .label("Attachment image preview"),
+                        ),
+                );
             }
             Preview::Binary => {
                 body = body.child(
@@ -6749,6 +6933,20 @@ impl Style {
                             move |s, n| {
                                 let inbox = s.inbox().unwrap();
                                 let msg_id = inbox.snapshot.messages[n].id;
+                                let thumb = inbox.snapshot.messages[n]
+                                    .attachment
+                                    .as_ref()
+                                    .and_then(|a| {
+                                        let is_img = a.label.as_ref() == "Photo"
+                                            || a.mime_type
+                                                .as_deref()
+                                                .is_some_and(|mt| mt.starts_with("image/"));
+                                        if !is_img {
+                                            return None;
+                                        }
+                                        let p = a.saved_path.as_ref().or(a.local_path.as_ref())?;
+                                        inbox.thumbnails.get(p)
+                                    });
                                 self.message(
                                     id,
                                     can_send,
@@ -6758,6 +6956,7 @@ impl Style {
                                     active_match,
                                     selected_message,
                                     inbox.copied_msg == Some((id, msg_id)),
+                                    thumb,
                                 )
                             },
                         )
@@ -6768,6 +6967,7 @@ impl Style {
                             active_match,
                             selected_message,
                             i.copied_msg,
+                            i.thumbnails.len(),
                             messages_version(&snap.messages),
                         )),
                 ),

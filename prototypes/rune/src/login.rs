@@ -277,6 +277,7 @@ impl Login {
             Event::Inbox(snapshot) => {
                 if let (Step::Ready(inbox), Some(tx)) = (&mut self.step, tx) {
                     inbox.update(*snapshot, tx);
+                    self.queue_photo_thumbnails();
                 }
                 return;
             }

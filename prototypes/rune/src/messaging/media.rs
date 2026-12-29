@@ -91,6 +91,14 @@ pub(super) fn attachment(content: &Value) -> Option<Attachment> {
     let local = &file["local"];
     let available = (1..=LIMIT).contains(&size)
         && (local["can_be_downloaded"] == true || local["is_downloading_completed"] == true);
+    let local_path = if local["is_downloading_completed"] == true {
+        local["path"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && !p.components().any(|c| c == Component::ParentDir))
+    } else {
+        None
+    };
     Some(Attachment {
         label: label.into(),
         file_name,
@@ -104,6 +112,7 @@ pub(super) fn attachment(content: &Value) -> Option<Attachment> {
             Transfer::Unavailable
         },
         saved_path: None,
+        local_path,
     })
 }
 
@@ -297,6 +306,100 @@ impl Transfers {
     }
 }
 
+pub fn decode_bmp_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let data_offset = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+    let dib_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?);
+    if dib_size < 40 {
+        return None;
+    }
+    let raw_w = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+    let raw_h = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+    let planes = u16::from_le_bytes(bytes[26..28].try_into().ok()?);
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
+    let compression = u32::from_le_bytes(bytes[30..34].try_into().ok()?);
+    if planes != 1 || compression != 0 || !matches!(bpp, 24 | 32) {
+        return None;
+    }
+    let width = u32::try_from(raw_w).ok()?;
+    let top_down = raw_h < 0;
+    let height = raw_h.unsigned_abs();
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    let bytes_per_pixel = (bpp / 8) as usize;
+    let row_stride = (width as usize).checked_mul(bytes_per_pixel)?.div_ceil(4) * 4;
+    let required = data_offset.checked_add(row_stride.checked_mul(height as usize)?)?;
+    if bytes.len() < required {
+        return None;
+    }
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..(height as usize) {
+        let src_y = if top_down {
+            y
+        } else {
+            (height as usize) - 1 - y
+        };
+        let row_start = data_offset + src_y * row_stride;
+        for x in 0..(width as usize) {
+            let s = row_start + x * bytes_per_pixel;
+            let d = (y * (width as usize) + x) * 4;
+            rgba[d] = bytes[s + 2];
+            rgba[d + 1] = bytes[s + 1];
+            rgba[d + 2] = bytes[s];
+            rgba[d + 3] = if bytes_per_pixel == 4 {
+                bytes[s + 3]
+            } else {
+                255
+            };
+        }
+    }
+    Some((width, height, rgba))
+}
+
+pub fn load_image_preview(path: &Path, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (mut file, _) = regular(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT || bytes.is_empty() {
+        return None;
+    }
+    if bytes.starts_with(b"BM") {
+        return decode_bmp_rgba(&bytes);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).ok()?;
+        let tmp =
+            std::env::temp_dir().join(format!("telerush-thumb-{}.bmp", u64::from_ne_bytes(rand)));
+        let max_dim = max_dim.clamp(32, 1024);
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "bmp", "-Z", &max_dim.to_string()])
+            .arg(path)
+            .arg("--out")
+            .arg(&tmp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok();
+        let decoded = if status.is_some_and(|s| s.success()) {
+            std::fs::read(&tmp).ok().and_then(|b| decode_bmp_rgba(&b))
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&tmp);
+        decoded
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = max_dim;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +530,37 @@ mod tests {
             fs::remove_dir(home.join("Downloads")).unwrap();
             symlink(&cache, home.join("Downloads")).unwrap();
             assert!(save(&source).is_none());
+        });
+    }
+
+    #[test]
+    fn decode_bmp_rgba_and_load_image_preview() {
+        // Minimal 2x1 24-bit uncompressed bottom-up BMP (pixel 0 = red, pixel 1 = blue).
+        let mut bmp = vec![0u8; 54 + 8];
+        let bmp_len = bmp.len() as u32;
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&bmp_len.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        // BGR pixels (padded to 8 bytes row stride).
+        bmp[54..57].copy_from_slice(&[0, 0, 255]); // red
+        bmp[57..60].copy_from_slice(&[255, 0, 0]); // blue
+
+        let (w, h, rgba) = decode_bmp_rgba(&bmp).expect("valid BMP");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+        assert!(decode_bmp_rgba(b"not a bmp").is_none());
+
+        sandbox(|home| {
+            let path = home.join("sample.bmp");
+            fs::write(&path, &bmp).unwrap();
+            let (lw, lh, lrgba) = load_image_preview(&path, 320).expect("load BMP preview");
+            assert_eq!((lw, lh), (2, 1));
+            assert_eq!(lrgba, rgba);
         });
     }
 }

@@ -171,6 +171,7 @@ pub struct Attachment {
     pub size: u64,
     pub status: Transfer,
     pub saved_path: Option<PathBuf>,
+    pub local_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,9 +183,17 @@ pub enum Transfer {
 }
 
 pub enum Preview {
-    Text { content: String, truncated: bool },
+    Text {
+        content: String,
+        truncated: bool,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
     Binary,
     Unreadable,
 }
 
-pub use media::{is_safe_download_path, read_text_preview};
+pub use media::{decode_bmp_rgba, is_safe_download_path, load_image_preview, read_text_preview};
