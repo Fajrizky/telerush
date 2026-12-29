@@ -562,3 +562,31 @@ fn reply_to_message_resolves_quote_and_sends_reply_to_field() {
     assert_eq!(req["reply_to"]["@type"], "inputMessageReplyToMessage");
     assert_eq!(req["reply_to"]["message_id"], 10);
 }
+
+#[test]
+fn pinned_message_loads_and_clears_on_unpin() {
+    let mut e = Engine::default();
+    e.update(&chat(1, 20));
+    e.request(Request::Open(1));
+    let reqs = e.take_requests();
+    let pinned_req = reqs
+        .iter()
+        .find(|v| kind(v) == "getChatPinnedMessage")
+        .expect("expected getChatPinnedMessage");
+    e.update(&json!({
+        "@type":"message","@extra":pinned_req["@extra"],
+        "chat_id":1,"id":55,"is_outgoing":false,
+        "sender_id":{"@type":"messageSenderUser","user_id":10},
+        "content":{"@type":"messageText","text":{"text":"Important notice"}}
+    }));
+    let s = e.snapshot().unwrap();
+    assert_eq!(
+        s.pinned_message.as_ref().map(|p| p.snippet.as_ref()),
+        Some("Important notice")
+    );
+    e.update(&json!({
+        "@type":"updateMessageIsPinned","chat_id":1,"message_id":55,"is_pinned":false
+    }));
+    e.published = None;
+    assert!(e.snapshot().unwrap().pinned_message.is_none());
+}

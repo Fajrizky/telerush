@@ -1,5 +1,6 @@
 use super::{
-    Chat, ChatKind, ForumTopic, Message, ReplyInfo, Request, Snapshot, media, notifications::Alerts,
+    Chat, ChatKind, ForumTopic, Message, PinnedMessage, ReplyInfo, Request, Snapshot, media,
+    notifications::Alerts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -199,6 +200,8 @@ pub(crate) struct Engine {
     topics_loading: Option<String>,
     more_topics: bool,
     topics_offset: (i64, i64, i64),
+    pinned_message: Option<PinnedMessage>,
+    pinned_req: Option<String>,
     messages: BTreeMap<i64, Entry>,
     history: Option<History>,
     older: bool,
@@ -254,6 +257,8 @@ impl Engine {
         self.topics_loading = None;
         self.more_topics = false;
         self.topics_offset = (0, 0, 0);
+        self.pinned_message = None;
+        self.pinned_req = None;
         self.messages.clear();
         self.history = None;
         self.older = false;
@@ -308,6 +313,14 @@ impl Engine {
             },
             last_date: number(&last_msg["date"]),
         })
+    }
+
+    fn load_pinned(&mut self, chat: i64) {
+        let tag = self.queue(
+            "pinned",
+            json!({"@type":"getChatPinnedMessage","chat_id":chat}),
+        );
+        self.pinned_req = Some(tag);
     }
 
     fn load(&mut self, chat: i64, before: i64) {
@@ -396,6 +409,7 @@ impl Engine {
                 self.close();
                 self.active = Some(chat);
                 self.queue("open", json!({"@type":"openChat","chat_id":chat}));
+                self.load_pinned(chat);
                 if is_forum {
                     self.load_topics(chat, false);
                 } else {
@@ -947,6 +961,38 @@ impl Engine {
                 }
             }
             self.dirty = true;
+        } else if self.pinned_req.as_deref() == Some(tag) {
+            self.pinned_req = None;
+            if kind(v) == "message" && number(&v["chat_id"]) == self.active.unwrap_or(0) {
+                let msg_id = number(&v["id"]);
+                let snippet: String = text(&v["content"])
+                    .replace('\n', " ")
+                    .chars()
+                    .take(80)
+                    .collect();
+                let sender_id = number(&v["sender_id"]["user_id"]);
+                let sender = if v["is_outgoing"] == true {
+                    "You".into()
+                } else {
+                    self.users
+                        .get(&sender_id)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "Pinned message".into())
+                };
+                self.pinned_message = Some(PinnedMessage {
+                    message_id: msg_id,
+                    sender,
+                    snippet: if snippet.is_empty() {
+                        "Attachment".into()
+                    } else {
+                        snippet.into()
+                    },
+                });
+            } else {
+                self.pinned_message = None;
+            }
+            self.dirty = true;
         } else if self.topics_loading.as_deref() == Some(tag) {
             self.topics_loading = None;
             if kind(v) == "forumTopics" {
@@ -1140,6 +1186,22 @@ impl Engine {
                     self.dirty = true;
                 }
             }
+            "updateMessageIsPinned" => {
+                if self.active == Some(number(&v["chat_id"])) {
+                    let chat_id = number(&v["chat_id"]);
+                    let msg_id = number(&v["message_id"]);
+                    if v["is_pinned"] == true {
+                        self.load_pinned(chat_id);
+                    } else if self
+                        .pinned_message
+                        .as_ref()
+                        .is_some_and(|p| p.message_id == msg_id)
+                    {
+                        self.pinned_message = None;
+                        self.dirty = true;
+                    }
+                }
+            }
             "updateDeleteMessages" if v["from_cache"] != true => {
                 for id in list(&v["message_ids"]) {
                     self.remove(number(&v["chat_id"]), number(id));
@@ -1283,6 +1345,7 @@ impl Engine {
             topics,
             loading_topics: self.topics_loading.is_some(),
             more_topics: self.more_topics,
+            pinned_message: self.pinned_message.clone(),
             messages,
             loading_chats: self.loading.is_some(),
             loading_history: self.history.is_some(),

@@ -3738,6 +3738,25 @@ mod tests {
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pinned_message_banner_renders_in_conversation() {
+        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.pinned_message = Some(telerush_rune::messaging::PinnedMessage {
+                    message_id: 11,
+                    sender: "Sam".into(),
+                    snippet: "Meeting at 3pm".into(),
+                });
+            }
+        });
+        frame(&mut rt);
+        assert!(rt.find("pinned-banner").is_some());
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
 }
 
 impl Inbox {
@@ -6865,6 +6884,47 @@ impl Style {
         }
         if let Some(v) = &i.viewing_attachment {
             return pane.child(self.attachment_viewer(v, i.viewer_copied));
+        }
+        if let Some(pinned) = &snap.pinned_message {
+            let jump_key = message_key(id, pinned.message_id);
+            let snippet = format!("Pinned · {}", plain_name(&pinned.snippet));
+            pane = pane
+                .child(
+                    row()
+                        .key("pinned-banner")
+                        .role("button")
+                        .label(format!(
+                            "Jump to pinned message: {}",
+                            plain_name(&pinned.snippet)
+                        ))
+                        .w_full()
+                        .min_h(40.0)
+                        .px(16.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .fill(Color::srgb(self.side))
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(2.0, -2.0, Color::srgb(self.teal))
+                        .hover(Color::srgb(self.teal).alpha(0.08))
+                        .on_press(move |_: &mut Login, tx: &mut Tx| {
+                            tx.scroll_into_view(jump_key.clone());
+                        })
+                        .child(
+                            col()
+                                .w(2.0)
+                                .h(18.0 * self.scale)
+                                .fill(Color::srgb(self.teal)),
+                        )
+                        .child(
+                            self.copy(snippet, 13.0, 500.0, self.ink)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                )
+                .child(self.hline());
         }
         let find_matches = if i.find_open {
             i.find_matches(id)

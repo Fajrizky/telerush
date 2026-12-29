@@ -99,6 +99,13 @@ pub struct ForumTopic {
     pub last_date: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PinnedMessage {
+    pub message_id: i64,
+    pub sender: Arc<str>,
+    pub snippet: Arc<str>,
+}
+
 #[derive(Default, Clone)]
 pub struct Snapshot {
     pub chats: Vec<Chat>,
@@ -108,6 +115,7 @@ pub struct Snapshot {
     pub topics: Vec<ForumTopic>,
     pub loading_topics: bool,
     pub more_topics: bool,
+    pub pinned_message: Option<PinnedMessage>,
     pub messages: Vec<Message>,
     pub loading_chats: bool,
     pub loading_history: bool,
