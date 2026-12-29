@@ -206,6 +206,7 @@ impl Login {
                     "3" => Some(2),
                     "4" => Some(3),
                     "5" => Some(4),
+                    "6" => Some(5),
                     _ => None,
                 } {
                     self.shortcut_folder(idx, tx);

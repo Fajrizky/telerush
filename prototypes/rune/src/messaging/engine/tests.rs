@@ -54,9 +54,10 @@ fn early_chats_main_order_filters_and_pagination() {
     e.start();
     e.request(Request::MoreChats);
     let first = e.take_requests();
-    assert_eq!(first.len(), 1);
-    assert_eq!(kind(&first[0]), "loadChats");
-    e.update(&json!({"@type":"ok","@extra":first[0]["@extra"]}));
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().any(|r| kind(r) == "getMe"));
+    let load_chats = first.iter().find(|r| kind(r) == "loadChats").unwrap();
+    e.update(&json!({"@type":"ok","@extra":load_chats["@extra"]}));
     e.request(Request::MoreChats);
     let next = take(&mut e, "loadChats");
     e.update(&json!({"@type":"error","code":404,"@extra":next["@extra"]}));
@@ -836,4 +837,55 @@ fn search_contacts_public_chat_open_user_and_join_leave() {
     let join = take(&mut e, "joinChat");
     assert_eq!(join["chat_id"], 99);
     assert!(!e.chats[&99].row.not_joined);
+}
+
+#[test]
+fn archive_server_drafts_and_saved_messages() {
+    let mut e = Engine::default();
+    e.start();
+    let reqs = e.take_requests();
+    let me = reqs.iter().find(|r| kind(r) == "getMe").unwrap();
+    e.update(&json!({"@type":"user","@extra":me["@extra"],"id":777}));
+    e.update(&chat(777, 15));
+    e.update(&json!({
+        "@type":"updateNewChat",
+        "chat":{
+            "id":50,"title":"Old Group",
+            "type":{"@type":"chatTypeBasicGroup","basic_group_id":1},
+            "positions":[{"list":{"@type":"chatListArchive"},"order":"5"}],
+            "draft_message":{"input_message_text":{"text":{"text":"hello draft"}}}
+        }
+    }));
+    let s = e.snapshot().unwrap();
+    assert!(s.chats.iter().any(|c| c.id == 777 && c.saved_messages));
+    let archived = s.chats.iter().find(|c| c.id == 50).unwrap();
+    assert!(archived.archived);
+    assert_eq!(archived.server_draft.as_deref(), Some("hello draft"));
+
+    e.request(Request::LoadArchive);
+    let load_arch = take(&mut e, "loadChats");
+    assert_eq!(load_arch["chat_list"]["@type"], "chatListArchive");
+
+    e.request(Request::SetArchived {
+        chat: 50,
+        archived: false,
+    });
+    let add_list = take(&mut e, "addChatToList");
+    assert_eq!(add_list["chat_list"]["@type"], "chatListMain");
+    assert!(!e.chats[&50].row.archived);
+
+    e.request(Request::SaveDraft {
+        chat: 50,
+        thread_id: 0,
+        text: "updated draft".into(),
+    });
+    let set_draft = take(&mut e, "setChatDraftMessage");
+    assert_eq!(
+        set_draft["draft_message"]["input_message_text"]["text"]["text"],
+        "updated draft"
+    );
+
+    e.request(Request::OpenSavedMessages);
+    let open = take(&mut e, "openChat");
+    assert_eq!(open["chat_id"], 777);
 }

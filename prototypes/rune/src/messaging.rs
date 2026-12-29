@@ -9,6 +9,17 @@ pub(crate) use engine::Engine;
 
 pub enum Request {
     MoreChats,
+    LoadArchive,
+    SetArchived {
+        chat: i64,
+        archived: bool,
+    },
+    SaveDraft {
+        chat: i64,
+        thread_id: i64,
+        text: String,
+    },
+    OpenSavedMessages,
     Open(i64),
     OpenTopic {
         chat: i64,
@@ -215,6 +226,9 @@ pub struct Chat {
     pub status: Arc<str>,
     pub online: bool,
     pub not_joined: bool,
+    pub archived: bool,
+    pub saved_messages: bool,
+    pub server_draft: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]

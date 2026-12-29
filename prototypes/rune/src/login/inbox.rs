@@ -30,6 +30,7 @@ enum Folder {
     Pinned,
     Drafts,
     Muted,
+    Archived,
 }
 
 impl Folder {
@@ -40,6 +41,7 @@ impl Folder {
             Self::Pinned => "Pinned",
             Self::Drafts => "Drafts",
             Self::Muted => "Muted",
+            Self::Archived => "Archived",
         }
     }
 
@@ -50,6 +52,7 @@ impl Folder {
             2 => Some(Self::Pinned),
             3 => Some(Self::Drafts),
             4 => Some(Self::Muted),
+            5 => Some(Self::Archived),
             _ => None,
         }
     }
@@ -642,6 +645,8 @@ fn chats_version(inbox: &Inbox, row_indices: &[usize]) -> u64 {
             c.online.hash(&mut h);
             c.status.as_ref().hash(&mut h);
             c.muted.hash(&mut h);
+            c.archived.hash(&mut h);
+            c.server_draft.hash(&mut h);
             c.last_date.hash(&mut h);
             c.last_outgoing.hash(&mut h);
             c.last_read.hash(&mut h);
@@ -695,8 +700,18 @@ impl Login {
                 }
             });
         }
+        let mut saved_draft: Option<(i64, i64, String)> = None;
         if let Some(old) = i.selected {
+            let tid = i.snapshot.active_topic.unwrap_or(0);
+            let old_server_draft = i
+                .snapshot
+                .chats
+                .iter()
+                .find(|c| c.id == old)
+                .and_then(|c| c.server_draft.as_deref())
+                .map(str::to_owned);
             let draft = std::mem::take(&mut i.draft);
+            let txt = draft.text.clone();
             if let Some(tid) = i.snapshot.active_topic {
                 if !draft.text.is_empty() {
                     i.topic_drafts.insert((old, tid), draft);
@@ -707,6 +722,14 @@ impl Login {
                 i.drafts.insert(old, draft);
             } else {
                 i.drafts.remove(&old);
+            }
+            if id != Some(old)
+                && (tid == 0
+                    && old_server_draft.as_deref() != Some(txt.trim())
+                    && (!txt.is_empty() || old_server_draft.is_some())
+                    || (tid != 0 && !txt.is_empty()))
+            {
+                saved_draft = Some((old, tid, txt));
             }
         }
         i.last_topic = None;
@@ -737,10 +760,29 @@ impl Login {
         i.focus_message = id.is_some();
         if let Some(id) = id {
             i.last_chat = Some(id);
-            i.draft = i.drafts.remove(&id).unwrap_or_default();
+            i.draft = i.drafts.remove(&id).unwrap_or_else(|| {
+                let mut edit = TextEdit::default();
+                if let Some(sd) = i
+                    .snapshot
+                    .chats
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.server_draft.as_deref())
+                {
+                    edit.text = sd.to_owned();
+                }
+                edit
+            });
             if i.snapshot.active == Some(id) {
                 i.focus_message = false;
                 tx.focus(field_key(id), true);
+            }
+            if let Some((old, tid, text)) = saved_draft {
+                self.request(Request::SaveDraft {
+                    chat: old,
+                    thread_id: tid,
+                    text,
+                });
             }
             if let Some(message_id) = jump {
                 self.request(Request::JumpToMessage {
@@ -757,6 +799,13 @@ impl Login {
             if let Some(id) = i.last_chat {
                 tx.scroll_into_view(chat_key(id));
                 tx.focus_when_shown(chat_key(id), true);
+            }
+            if let Some((old, tid, text)) = saved_draft {
+                self.request(Request::SaveDraft {
+                    chat: old,
+                    thread_id: tid,
+                    text,
+                });
             }
             self.request(Request::Close);
         }
@@ -835,6 +884,7 @@ impl Login {
         let is_forum = c.is_forum;
         let is_pinned = i.is_pinned(c);
         let is_muted = c.muted;
+        let is_archived = c.archived;
         let is_unread = c.unread > 0 || c.marked_unread;
         let has_draft = i.has_draft(id);
         let title = plain_name(&c.title);
@@ -862,6 +912,10 @@ impl Login {
                 } else {
                     "Mark as unread"
                 },
+            ))
+            .item(PopupItem::new(
+                "archive",
+                if is_archived { "Unarchive" } else { "Archive" },
             ))
             .item(PopupItem::new("info", "Chat info"))
             .separator();
@@ -933,6 +987,21 @@ impl Login {
                     };
                     if let Some(unread) = next {
                         s.request(Request::SetUnread { chat: id, unread });
+                    }
+                }
+                "archive" => {
+                    let next = if let Step::Ready(i) = &mut s.step {
+                        if let Some(c) = i.snapshot.chats.iter_mut().find(|c| c.id == id) {
+                            c.archived = !c.archived;
+                            Some(c.archived)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(archived) = next {
+                        s.request(Request::SetArchived { chat: id, archived });
                     }
                 }
                 "info" => {
@@ -1311,6 +1380,9 @@ impl Login {
             if i.narrow.get() && i.selected.is_some() {
                 self.select(None, tx);
             }
+        }
+        if folder == Folder::Archived {
+            self.request(Request::LoadArchive);
         }
     }
 
@@ -1835,6 +1907,10 @@ mod tests {
                     rt.click("Chats");
                     assert!(matches!(
                         rx.try_recv(),
+                        Ok(Command::Messaging(Request::SaveDraft { chat: 2, thread_id: 0, text })) if text == "discard"
+                    ));
+                    assert!(matches!(
+                        rx.try_recv(),
                         Ok(Command::Messaging(Request::Close))
                     ));
                 }
@@ -1911,10 +1987,20 @@ mod tests {
                     frame(&mut rt);
                     assert!(matches!(
                         rx.try_recv(),
+                        Ok(Command::Messaging(Request::SaveDraft { chat: 1, thread_id: 0, text })) if text == "only here"
+                    ));
+                    assert!(matches!(
+                        rx.try_recv(),
                         Ok(Command::Messaging(Request::Close))
                     ));
                 }
                 rt.click("chat-2");
+                if size.0 >= 720.0 {
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Ok(Command::Messaging(Request::SaveDraft { chat: 1, thread_id: 0, text })) if text == "only here"
+                    ));
+                }
                 assert!(matches!(
                     rx.try_recv(),
                     Ok(Command::Messaging(Request::Open(2)))
@@ -2367,6 +2453,10 @@ mod tests {
             }
         });
         key(&mut rt, Key::Enter);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::SaveDraft { chat: 1, thread_id: 0, text })) if text == "alpha draft"
+        ));
         assert!(matches!(
             rx.try_recv(),
             Ok(Command::Messaging(Request::Open(2)))
@@ -4084,6 +4174,67 @@ mod tests {
         ));
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
+
+    #[test]
+    fn archived_folder_archive_action_saved_messages_and_server_draft() {
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.chats.push(Chat {
+                    id: 99,
+                    title: "Archived Chat".into(),
+                    archived: true,
+                    can_send: true,
+                    ..Default::default()
+                });
+                i.snapshot.chats[0].server_draft = Some("Resume draft".into());
+            }
+        });
+        frame(&mut rt);
+        // Archived chat is hidden from All.
+        assert!(rt.find("chat-99").is_none());
+        // Switch to Archived folder triggers LoadArchive and shows chat-99.
+        rt.click("Filter archived");
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::LoadArchive))
+        ));
+        assert!(rt.find("chat-99").is_some());
+        // Back to All, selecting chat-1 prefills server_draft.
+        rt.click("Filter all");
+        frame(&mut rt);
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        assert_eq!(rt.state.inbox().unwrap().draft.text, "Resume draft");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
+        // Context menu Archive emits SetArchived.
+        let (x, y) = rt.find("chat-1").expect("chat-1");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("archive")).unwrap();
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::SetArchived {
+                chat: 1,
+                archived: true
+            }))
+        ));
+        // Saved Messages shortcut in Account menu.
+        rt.click("Account");
+        frame(&mut rt);
+        rt.click("saved-messages-btn");
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::OpenSavedMessages))
+        ));
+    }
 }
 
 impl Inbox {
@@ -4110,6 +4261,14 @@ impl Inbox {
             .iter()
             .find(|((cid, _), d)| *cid == id && !d.text.trim().is_empty())
             .map(|(_, d)| d.text.trim())
+            .or_else(|| {
+                self.snapshot
+                    .chats
+                    .iter()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.server_draft.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            })
     }
 
     fn has_draft(&self, id: i64) -> bool {
@@ -4129,11 +4288,12 @@ impl Inbox {
             .enumerate()
             .filter(|(_, c)| {
                 let folder_ok = match self.folder {
-                    Folder::All => true,
-                    Folder::Unread => c.unread > 0 || c.marked_unread,
-                    Folder::Pinned => self.is_pinned(c),
-                    Folder::Drafts => self.has_draft(c.id),
-                    Folder::Muted => c.muted,
+                    Folder::All => !c.archived,
+                    Folder::Unread => !c.archived && (c.unread > 0 || c.marked_unread),
+                    Folder::Pinned => !c.archived && self.is_pinned(c),
+                    Folder::Drafts => !c.archived && self.has_draft(c.id),
+                    Folder::Muted => !c.archived && c.muted,
+                    Folder::Archived => c.archived,
                 };
                 folder_ok
                     && (query.is_empty()
@@ -4162,6 +4322,9 @@ impl Inbox {
     fn folder_counts(&self) -> (usize, usize, usize, usize) {
         let (mut unread, mut pinned, mut drafts, mut muted) = (0, 0, 0, 0);
         for c in &self.snapshot.chats {
+            if c.archived {
+                continue;
+            }
             if c.unread > 0 || c.marked_unread {
                 unread += 1;
             }
@@ -4717,6 +4880,19 @@ impl Style {
                     }
                 },
             ))
+            .child(rail_btn(
+                "Filter archived",
+                "Archived",
+                IconKind::Archive,
+                inbox.snapshot.chats.iter().filter(|c| c.archived).count(),
+                inbox.folder == Folder::Archived,
+                |s, _| {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.folder = Folder::Archived;
+                    }
+                    s.request(Request::LoadArchive);
+                },
+            ))
             .child(col().grow(1.0).min_h(0.0))
             .child(
                 self.icon_button(
@@ -5211,6 +5387,7 @@ impl Style {
                     Folder::Pinned => "No pinned chats.",
                     Folder::Drafts => "No drafts.",
                     Folder::Muted => "No muted chats.",
+                    Folder::Archived => "No archived chats.",
                     Folder::All => "No chats to show.",
                 };
                 list_col = list_col.child(
@@ -5283,6 +5460,15 @@ impl Style {
         if inbox.account_open {
             account = account
                 .on_escape(Login::close_account)
+                .child(
+                    self.button_with_key("saved-messages-btn", "Saved Messages", true, |s, _| {
+                        if let Step::Ready(i) = &mut s.step {
+                            i.account_open = false;
+                        }
+                        s.request(Request::OpenSavedMessages);
+                    })
+                    .w_full(),
+                )
                 .child(
                     self.button(
                         if on {

@@ -74,6 +74,7 @@ struct SupergroupMeta {
 struct Conversation {
     row: Chat,
     order: i64,
+    archive_order: i64,
     last_id: i64,
     last_read_outbox_id: i64,
     supergroup_id: i64,
@@ -103,16 +104,31 @@ impl Conversation {
     }
 
     fn positions(&mut self, v: &Value) {
-        if let Some(pos) = list(&v["positions"])
+        let positions = list(&v["positions"]);
+        if let Some(pos) = positions
             .iter()
             .find(|p| kind(&p["list"]) == "chatListMain")
         {
             self.order = number(&pos["order"]);
             self.row.pinned = pos["is_pinned"] == true;
-        } else {
+        } else if !positions.is_empty() {
             self.order = 0;
             self.row.pinned = false;
         }
+        if let Some(pos) = positions
+            .iter()
+            .find(|p| kind(&p["list"]) == "chatListArchive")
+        {
+            self.archive_order = number(&pos["order"]);
+        } else if !positions.is_empty() {
+            self.archive_order = 0;
+        }
+        self.row.archived = self.archive_order > 0 && self.order == 0;
+    }
+
+    fn draft(&mut self, draft_msg: &Value) {
+        let draft_txt = string(&draft_msg["input_message_text"]["text"]["text"]).trim();
+        self.row.server_draft = (!draft_txt.is_empty()).then(|| Arc::from(draft_txt));
     }
 
     fn last(&mut self, message: &Value) {
@@ -286,6 +302,8 @@ pub(crate) struct Engine {
     basic_groups: BTreeMap<i64, u32>,
     users: BTreeMap<i64, Arc<str>>,
     user_statuses: HashMap<i64, (Arc<str>, bool)>,
+    me_id: i64,
+    me_req: Option<String>,
     connection: ConnectionState,
     active: Option<i64>,
     active_topic: Option<i64>,
@@ -339,6 +357,9 @@ impl Engine {
 
     pub fn start(&mut self) {
         self.more = true;
+        if self.me_id == 0 && self.me_req.is_none() {
+            self.me_req = Some(self.queue("me", json!({"@type":"getMe"})));
+        }
         self.request(Request::MoreChats);
     }
 
@@ -515,7 +536,7 @@ impl Engine {
     fn target(&self, chat: i64) -> Option<&Conversation> {
         self.chats
             .get(&chat)
-            .filter(|c| self.active == Some(chat) && c.order > 0)
+            .filter(|c| self.active == Some(chat) && (c.order > 0 || c.archive_order > 0))
     }
 
     pub fn request(&mut self, request: Request) {
@@ -529,8 +550,91 @@ impl Engine {
                 ));
                 self.dirty = true;
             }
+            Request::LoadArchive => {
+                self.queue(
+                    "archive",
+                    json!({
+                        "@type":"loadChats","chat_list":{"@type":"chatListArchive"},"limit":PAGE
+                    }),
+                );
+            }
+            Request::SetArchived { chat, archived } => {
+                if let Some(c) = self.chats.get_mut(&chat) {
+                    c.row.archived = archived;
+                    if archived {
+                        c.archive_order = c.archive_order.max(c.order.max(1));
+                        c.order = 0;
+                    } else {
+                        c.order = c.order.max(c.archive_order.max(1));
+                        c.archive_order = 0;
+                    }
+                    self.dirty = true;
+                    let list_type = if archived {
+                        "chatListArchive"
+                    } else {
+                        "chatListMain"
+                    };
+                    self.queue(
+                        "set_archive",
+                        json!({
+                            "@type":"addChatToList",
+                            "chat_id":chat,
+                            "chat_list":{"@type":list_type}
+                        }),
+                    );
+                }
+            }
+            Request::SaveDraft {
+                chat,
+                thread_id,
+                text,
+            } => {
+                let trimmed = text.trim();
+                let draft_message = if trimmed.is_empty() {
+                    Value::Null
+                } else {
+                    json!({
+                        "@type":"draftMessage",
+                        "input_message_text":{
+                            "@type":"inputMessageText",
+                            "text":{"@type":"formattedText","text":trimmed,"entities":[]}
+                        }
+                    })
+                };
+                if let Some(c) = self.chats.get_mut(&chat)
+                    && thread_id == 0
+                {
+                    c.row.server_draft = (!trimmed.is_empty()).then(|| Arc::from(trimmed));
+                    self.dirty = true;
+                }
+                self.queue(
+                    "draft",
+                    json!({
+                        "@type":"setChatDraftMessage",
+                        "chat_id":chat,
+                        "message_thread_id":thread_id,
+                        "draft_message":draft_message
+                    }),
+                );
+            }
+            Request::OpenSavedMessages => {
+                if let Some(id) = self
+                    .chats
+                    .values()
+                    .find(|c| c.row.saved_messages)
+                    .map(|c| c.row.id)
+                {
+                    self.request(Request::Open(id));
+                } else if self.me_id != 0 {
+                    let me_id = self.me_id;
+                    self.request(Request::OpenUser(me_id));
+                }
+            }
             Request::Open(chat)
-                if self.chats.get(&chat).is_some_and(|c| c.order > 0)
+                if self
+                    .chats
+                    .get(&chat)
+                    .is_some_and(|c| c.order > 0 || c.archive_order > 0)
                     && self.active != Some(chat) =>
             {
                 let is_forum = self.chats.get(&chat).is_some_and(|c| c.row.is_forum);
@@ -645,7 +749,11 @@ impl Engine {
             }
             Request::Latest(chat) if self.active == Some(chat) => self.load(chat, 0),
             Request::JumpToMessage { chat, message_id }
-                if message_id > 0 && self.chats.get(&chat).is_some_and(|c| c.order > 0) =>
+                if message_id > 0
+                    && self
+                        .chats
+                        .get(&chat)
+                        .is_some_and(|c| c.order > 0 || c.archive_order > 0) =>
             {
                 if self.active != Some(chat) {
                     self.close();
@@ -1067,6 +1175,7 @@ impl Engine {
                 marked_unread: v["is_marked_as_unread"] == true,
                 status,
                 online,
+                saved_messages: self.me_id != 0 && private_user_id == self.me_id,
                 ..Default::default()
             },
             last_read_outbox_id: number(&v["last_read_outbox_message_id"]),
@@ -1079,6 +1188,7 @@ impl Engine {
         c.permissions(&v["permissions"]);
         c.settings(&v["notification_settings"]);
         c.positions(v);
+        c.draft(&v["draft_message"]);
         c.last(&v["last_message"]);
         self.chats.insert(id, c);
         if self.chats.len() > CHAT_LIMIT {
@@ -1118,16 +1228,35 @@ impl Engine {
                 c.row.last_read =
                     c.row.last_outgoing && c.last_id > 0 && c.last_id <= c.last_read_outbox_id;
             }
-            "updateChatPosition" if kind(&v["position"]["list"]) == "chatListMain" => {
-                c.order = number(&v["position"]["order"]);
-                c.row.pinned = v["position"]["is_pinned"] == true;
+            "updateChatPosition" => {
+                match kind(&v["position"]["list"]) {
+                    "chatListMain" => {
+                        c.order = number(&v["position"]["order"]);
+                        c.row.pinned = v["position"]["is_pinned"] == true;
+                    }
+                    "chatListArchive" => {
+                        c.archive_order = number(&v["position"]["order"]);
+                    }
+                    _ => return,
+                }
+                c.row.archived = c.archive_order > 0 && c.order == 0;
             }
-            "updateChatRemovedFromList" if kind(&v["chat_list"]) == "chatListMain" => c.order = 0,
+            "updateChatRemovedFromList" => {
+                match kind(&v["chat_list"]) {
+                    "chatListMain" => c.order = 0,
+                    "chatListArchive" => c.archive_order = 0,
+                    _ => return,
+                }
+                c.row.archived = c.archive_order > 0 && c.order == 0;
+            }
             "updateChatLastMessage" => {
                 c.last(&v["last_message"]);
                 c.positions(v);
             }
-            "updateChatDraftMessage" => c.positions(v),
+            "updateChatDraftMessage" => {
+                c.draft(&v["draft_message"]);
+                c.positions(v);
+            }
             "updateChatAction" => {
                 c.row.typing = kind(&v["action"]) == "chatActionTyping";
                 c.typing_since = c.row.typing.then(Instant::now);
@@ -1143,7 +1272,7 @@ impl Engine {
             }
             _ => return,
         }
-        if c.order == 0 && self.active == Some(id) {
+        if c.order == 0 && c.archive_order == 0 && self.active == Some(id) {
             self.close();
         }
         self.dirty = true;
@@ -1287,7 +1416,21 @@ impl Engine {
     }
 
     fn reply(&mut self, tag: &str, v: &Value) {
-        if self.loading.as_deref() == Some(tag) {
+        if self.me_req.as_deref() == Some(tag) {
+            self.me_req = None;
+            if kind(v) == "user" {
+                let id = number(&v["id"]);
+                if id != 0 {
+                    self.me_id = id;
+                    for c in self.chats.values_mut() {
+                        if c.private_user_id == id {
+                            c.row.saved_messages = true;
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+        } else if self.loading.as_deref() == Some(tag) {
             self.loading = None;
             if kind(v) == "error" {
                 if number(&v["code"]) == 404 {
@@ -1753,8 +1896,12 @@ impl Engine {
         {
             return None;
         }
-        let mut chats: Vec<_> = self.chats.values().filter(|c| c.order > 0).collect();
-        chats.sort_unstable_by_key(|c| std::cmp::Reverse((c.order, c.row.id)));
+        let mut chats: Vec<_> = self
+            .chats
+            .values()
+            .filter(|c| c.order > 0 || c.archive_order > 0)
+            .collect();
+        chats.sort_unstable_by_key(|c| std::cmp::Reverse((c.order.max(c.archive_order), c.row.id)));
         let active_read_outbox = self
             .active
             .and_then(|id| self.chats.get(&id))
