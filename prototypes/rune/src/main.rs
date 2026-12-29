@@ -4364,16 +4364,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     panes
 }
 
+// Default to login when launched directly (including macOS LaunchServices -psn_*).
 // Keep probes, benchmark flags and Rune inspection tools out of the login process.
 fn login_mode(args: impl Iterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<bool, ()> {
-    let mut login = false;
-    for (i, arg) in args.enumerate() {
-        if login || (i > 0 && arg.as_ref() == "--login") {
-            return Err(());
+    let mut saw_login = false;
+    let mut saw_other = false;
+    for arg in args {
+        let arg = arg.as_ref();
+        if arg == "--login" {
+            if saw_login || saw_other {
+                return Err(());
+            }
+            saw_login = true;
+        } else if arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+            continue;
+        } else {
+            if saw_login {
+                return Err(());
+            }
+            saw_other = true;
         }
-        login = arg.as_ref() == "--login";
     }
-    Ok(login)
+    Ok(saw_login || !saw_other)
 }
 
 fn main() {
@@ -4445,9 +4457,16 @@ mod tests {
 
     #[test]
     fn login_is_exclusive() {
+        assert_eq!(login_mode(std::iter::empty::<&str>()), Ok(true));
+        assert_eq!(login_mode(["-psn_0_12345"].into_iter()), Ok(true));
         assert_eq!(login_mode(["--login"].into_iter()), Ok(true));
+        assert_eq!(login_mode(["--demo"].into_iter()), Ok(false));
+        assert_eq!(login_mode(["--empty"].into_iter()), Ok(false));
+        assert_eq!(login_mode(["--tdlib-check"].into_iter()), Ok(false));
         assert_eq!(login_mode(["--empty", "--tdlib"].into_iter()), Ok(false));
+        assert_eq!(login_mode(["--demo", "--tdlib"].into_iter()), Ok(false));
         for arg in [
+            "--demo",
             "--empty",
             "--tdlib",
             "--tdlib-check",

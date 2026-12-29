@@ -62,7 +62,7 @@ pub fn spawn_joinable() -> (
             events,
             storage::read,
             storage::write,
-            storage::delete,
+            storage::delete_local_key,
             session,
         )
     });

@@ -23,7 +23,7 @@ pub fn run() {
         on_key: Some(Login::on_key),
         ..AppSpec::without_init("TeleRush", (480.0, 640.0), view)
     }
-    .with_state(Login::new(commands))
+    .with_state(Login::new_auto_connect(commands))
     .chrome(rune::Chrome {
         full_size_content: false,
         traffic_lights: None,
@@ -97,6 +97,12 @@ impl Login {
         {
             Self::new_with_config(commands, AppConfig::load(), true)
         }
+    }
+
+    fn new_auto_connect(commands: Sender<Command>) -> Self {
+        let mut state = Self::new(commands);
+        state.connect();
+        state
     }
 
     fn new_with_config(commands: Sender<Command>, config: AppConfig, persist: bool) -> Self {
@@ -543,6 +549,14 @@ mod tests {
     use super::*;
     use rune::{Env, KeyEvent, Runtime};
     use std::sync::mpsc::{TryRecvError, channel};
+
+    #[test]
+    fn auto_connect_starts_connecting_immediately() {
+        let (tx, rx) = channel();
+        let state = Login::new_auto_connect(tx);
+        assert!(matches!(state.step, Step::Connecting));
+        assert!(matches!(rx.try_recv(), Ok(Command::Connect)));
+    }
 
     #[test]
     fn shutdown_allows_cleanup_but_does_not_wait_forever() {

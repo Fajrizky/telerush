@@ -53,6 +53,8 @@ def measure(app, mode, variant, seconds):
     argv = [str(BINARIES[app])]
     if mode == "empty":
         argv.append("--empty")
+    elif app == "rune" and mode == "demo":
+        argv.append("--demo")
     if variant == "tdlib":
         argv.append("--tdlib")
     row = {"utc": datetime.now(timezone.utc).isoformat(), "status": "launch_failed"}

@@ -103,7 +103,35 @@ def api_credentials(path):
     return str(api_id), hashes[0]
 
 
-def build_env(output, credentials=None):
+def parse_version(text):
+    if not isinstance(text, str) or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", text):
+        raise ValueError(f"Invalid macOS version: {text}")
+    parts = tuple(int(part) for part in text.split("."))
+    return (parts + (0,))[:3]
+
+
+def resolve_sdk(sdk=None):
+    if sdk is None:
+        return SDK
+    if sdk == "auto":
+        resolved = run(["/usr/bin/xcrun", "--show-sdk-path"]).strip()
+        if not resolved:
+            raise ValueError("xcrun did not return an SDK path")
+        return resolved
+    return sdk
+
+
+def release_tag(tag=None):
+    value = "0.1.0-alpha" if tag is None else tag
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+        raise ValueError(f"Invalid release tag: {value}")
+    return value
+
+
+def build_env(output, credentials=None, *, sdk=None, min_os=None):
+    sdk_path = SDK if sdk is None else sdk
+    target_os = MIN_OS if min_os is None else min_os
+    parse_version(target_os)
     env = clean_env()
     env.pop("RUSTFLAGS", None)
     env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([
@@ -111,7 +139,7 @@ def build_env(output, credentials=None):
         "--remap-path-prefix", f"{Path.home()}=/home/build",
         "--remap-path-prefix", f"{output}=/build",
     ])
-    env.update(SDKROOT=SDK, MACOSX_DEPLOYMENT_TARGET=MIN_OS,
+    env.update(SDKROOT=sdk_path, MACOSX_DEPLOYMENT_TARGET=target_os,
                CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0",
                TELERUSH_TDLIB_DEV_ROOT="")
     if credentials is not None:
@@ -122,10 +150,14 @@ def build_env(output, credentials=None):
 def build(args):
     credentials = (api_credentials(args.api_credentials_file)
                    if getattr(args, "api_credentials_file", None) else None)
-    if not Path(SDK).is_dir():
-        raise ValueError(f"Required SDK not found: {SDK}")
+    sdk = resolve_sdk(getattr(args, "sdk", None))
+    min_os = getattr(args, "min_os", None) or MIN_OS
+    parse_version(min_os)
+    if not Path(sdk).is_dir():
+        raise ValueError(f"Required SDK not found: {sdk}")
     output = new_output(args.output)
-    run(build_command(output), env=build_env(output, credentials), cwd=ROOT)
+    run(build_command(output),
+        env=build_env(output, credentials, sdk=sdk, min_os=min_os), cwd=ROOT)
     binary = output / "target/aarch64-apple-darwin/release" / BUILD_BINARY
     print(binary)
 
@@ -260,7 +292,9 @@ def license_files(directory):
     return sorted(files)
 
 
-def info_plist():
+def info_plist(min_os=None):
+    target_os = MIN_OS if min_os is None else min_os
+    parse_version(target_os)
     return {
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleName": "TeleRush",
@@ -269,7 +303,7 @@ def info_plist():
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "0.1.0",
         "CFBundleVersion": "1",
-        "LSMinimumSystemVersion": MIN_OS,
+        "LSMinimumSystemVersion": target_os,
         "LSArchitecturePriority": ["arm64"],
         "NSHighResolutionCapable": True,
         "TeleRushReleaseChannel": "alpha",
@@ -292,7 +326,9 @@ def native_manifest(app):
              "dependencies": native_info(path)[0]} for path in paths]
 
 
-def validate_native(path, app):
+def validate_native(path, app, *, min_os=None):
+    target_os = MIN_OS if min_os is None else min_os
+    max_version = parse_version(target_os)
     arch = run(["/usr/bin/lipo", "-archs", path]).strip().split()
     if arch != ["arm64"]:
         raise ValueError(f"Expected arm64-only native file: {path.name}")
@@ -307,8 +343,8 @@ def validate_native(path, app):
         raise ValueError(f"Missing macOS deployment metadata: {path.name}")
     for minimum in minimums:
         version = tuple(int(part) for part in minimum.split("."))
-        if (version + (0, 0))[:3] > (27, 2, 0):
-            raise ValueError(f"Deployment minimum exceeds {MIN_OS}: {path.name}")
+        if (version + (0, 0))[:3] > max_version:
+            raise ValueError(f"Deployment minimum exceeds {target_os}: {path.name}")
     for dep in deps:
         if system_dependency(dep):
             continue
@@ -326,14 +362,16 @@ def validate_native(path, app):
     run(["/usr/bin/codesign", "--verify", "--strict", path])
 
 
-def qa_app(app):
+def qa_app(app, *, min_os=None):
+    target_os = MIN_OS if min_os is None else min_os
+    parse_version(target_os)
     app = app.resolve()
     for path in app.rglob("*"):
         if path.is_symlink():
             raise ValueError("Bundle must not contain symlinks")
     with (app / "Contents/Info.plist").open("rb") as stream:
         metadata = plistlib.load(stream)
-    for key, value in info_plist().items():
+    for key, value in info_plist(min_os=target_os).items():
         if metadata.get(key) != value:
             raise ValueError(f"Unexpected Info.plist value: {key}")
     license_files(app / "Contents/Resources/Licenses")
@@ -344,7 +382,7 @@ def qa_app(app):
     for path in binaries:
         if not path.is_file():
             raise ValueError("Unexpected native bundle directory")
-        validate_native(path, app)
+        validate_native(path, app, min_os=target_os)
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
     # Copy to an unrelated location; do not execute in-place or inherit any
     # dynamic-loader overrides. Only this owned temporary tree is cleaned up.
@@ -370,12 +408,37 @@ def qa_app(app):
             "minimum_os_runtime": "not tested"}
 
 
+def create_dmg(app_path, dmg_path):
+    app_path = Path(app_path).resolve(strict=True)
+    if not app_path.is_dir() or app_path.suffix != ".app":
+        raise ValueError(f"Expected .app bundle directory: {app_path}")
+    dmg_path = Path(dmg_path)
+    with tempfile.TemporaryDirectory(prefix="telerush-dmg-stage-") as temporary:
+        staging = Path(temporary)
+        shutil.copytree(app_path, staging / app_path.name)
+        (staging / "Applications").symlink_to("/Applications")
+        run([
+            "/usr/bin/hdiutil", "create",
+            "-volname", "TeleRush",
+            "-srcfolder", staging,
+            "-ov",
+            "-format", "UDZO",
+            dmg_path,
+        ])
+    return dmg_path
+
+
 def package(args):
     binary = Path(args.binary).resolve(strict=True)
     tdlib = Path(args.tdlib).resolve(strict=True)
     licenses = Path(args.licenses).absolute()
     files = license_files(licenses)
     library_dirs = [Path(path).resolve(strict=True) for path in args.library_dir]
+    sdk = resolve_sdk(getattr(args, "sdk", None))
+    min_os = getattr(args, "min_os", None) or MIN_OS
+    parse_version(min_os)
+    tag = release_tag(getattr(args, "tag", None))
+    build_dmg = bool(getattr(args, "dmg", False))
     output = new_output(args.output)
     app = output / "TeleRush.app"
     macos = app / "Contents/MacOS"
@@ -391,21 +454,28 @@ def package(args):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     with (app / "Contents/Info.plist").open("wb") as stream:
-        plistlib.dump(info_plist(), stream, sort_keys=True)
+        plistlib.dump(info_plist(min_os=min_os), stream, sort_keys=True)
     libraries = copy_native_closure(binary, tdlib, frameworks, copied_binary, library_dirs)
     for library in libraries:
         run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", library])
     run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app])
-    qa = qa_app(app)
+    qa = qa_app(app, min_os=min_os)
+    archive = output / f"TeleRush-{tag}-arm64.zip"
+    run(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, archive])
+    artifacts = [{"path": archive.name, "sha256": digest(archive)}]
+    if build_dmg:
+        dmg = output / f"TeleRush-{tag}-arm64.dmg"
+        create_dmg(app, dmg)
+        artifacts.append({"path": dmg.name, "sha256": digest(dmg)})
     manifest = {"schema": 1, "bundle_id": BUNDLE_ID, "channel": "alpha",
-                "minimum_os": MIN_OS, "sdk": Path(SDK).name, "qa": qa,
+                "minimum_os": min_os, "sdk": Path(sdk).name, "qa": qa,
+                "artifacts": artifacts,
                 "native": native_manifest(app),
                 "licenses": [{"path": str(path.relative_to(notices)), "sha256": digest(path)}
                              for path in sorted(notices.rglob("*")) if path.is_file()]}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    archive = output / "TeleRush-0.1.0-alpha-arm64.zip"
-    run(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, archive])
-    (output / "SHA256SUMS").write_text(f"{digest(archive)}  {archive.name}\n")
+    checksums = "".join(f"{item['sha256']}  {item['path']}\n" for item in artifacts)
+    (output / "SHA256SUMS").write_text(checksums)
     print(output)
 
 
@@ -416,15 +486,25 @@ def main():
     build_parser = commands.add_parser("build")
     build_parser.add_argument("--output", required=True)
     build_parser.add_argument("--api-credentials-file")
+    build_parser.add_argument("--sdk")
+    build_parser.add_argument("--min-os")
     build_parser.set_defaults(action=build)
     package_parser = commands.add_parser("package")
     for name in ("binary", "tdlib", "licenses", "output"):
         package_parser.add_argument("--" + name, required=True)
     package_parser.add_argument("--library-dir", action="append", default=[])
+    package_parser.add_argument("--sdk")
+    package_parser.add_argument("--min-os")
+    package_parser.add_argument("--tag")
+    package_parser.add_argument("--dmg", action="store_true")
     package_parser.set_defaults(action=package)
     qa_parser = commands.add_parser("qa")
     qa_parser.add_argument("--app", required=True)
-    qa_parser.set_defaults(action=lambda args: print(json.dumps(qa_app(Path(args.app)), indent=2)))
+    qa_parser.add_argument("--min-os")
+    qa_parser.set_defaults(
+        action=lambda args: print(json.dumps(
+            qa_app(Path(args.app), min_os=args.min_os), indent=2))
+    )
     args = parser.parse_args()
     try:
         args.action(args)

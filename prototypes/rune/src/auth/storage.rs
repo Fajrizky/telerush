@@ -4,10 +4,14 @@ use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 use serde_json::{Value, json};
-use std::fs::{DirBuilder, File};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+// Darwin <sys/fcntl.h>: reject symlinks in any path component at open time.
+const O_NOFOLLOW_ANY: i32 = 0x20000000;
+const DATABASE_KEY_FILE: &str = "database.key";
 const SERVICE: &str = "io.github.fajrizky.telerush";
 const API: &str = "api-credentials";
 const KEYCHAIN: &str = "Allow Keychain access and try again.";
@@ -60,6 +64,44 @@ pub(super) fn delete(account: &str) -> Result<()> {
     }
 }
 
+fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW_ANY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(KEY),
+    };
+    let meta = file.metadata().map_err(|_| KEY)?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 || meta.len() != 32 {
+        return Err(KEY);
+    }
+    let mut key = Vec::with_capacity(32);
+    file.read_to_end(&mut key).map_err(|_| KEY)?;
+    if key.len() != 32 {
+        return Err(KEY);
+    }
+    Ok(Some(key))
+}
+
+fn write_local_key(path: &Path, key: &[u8; 32]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW_ANY)
+        .open(path)
+        .map_err(|_| KEY)?;
+    file.write_all(key).map_err(|_| KEY)?;
+    file.sync_all().map_err(|_| KEY)
+}
+
+pub(super) fn delete_local_key(_account: &str) -> Result<()> {
+    Ok(())
+}
+
 fn remove_session_data(root: &Path, home: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let expected = home.join("Library/Application Support/TeleRush");
@@ -75,7 +117,7 @@ fn remove_session_data(root: &Path, home: &Path) -> std::io::Result<()> {
     if root.canonicalize()? != expected.canonicalize()? {
         return Err(std::io::Error::other("unexpected root"));
     }
-    for name in ["db", "files"] {
+    for name in ["db", "files", DATABASE_KEY_FILE] {
         let child = root.join(name);
         match std::fs::symlink_metadata(&child) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -228,11 +270,12 @@ pub(super) fn parameters(
     private_dir(&db)?;
     private_dir(&files)?;
     let empty = db.read_dir().map_err(|_| STORAGE)?.next().is_none();
-    let existing = checked(cancelled, || read("database-key"))?;
+    let key_path = root.join(DATABASE_KEY_FILE);
+    let existing = checked(cancelled, || read_local_key(&key_path))?;
     let key = database_key(existing, empty, || {
         let mut key = [0; 32];
         checked(cancelled, || getrandom::fill(&mut key).map_err(|_| KEY))?;
-        checked(cancelled, || write("database-key", &key))?;
+        checked(cancelled, || write_local_key(&key_path, &key))?;
         Ok(key)
     })?;
     let params = json!({
@@ -386,7 +429,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cleanup_removes_only_db_and_files_without_following_child_symlinks() {
+    fn local_key_roundtrip_and_safety_checks() {
+        use std::os::unix::fs::symlink;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("telerush-local-key-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let key_path = base.join(DATABASE_KEY_FILE);
+        assert_eq!(read_local_key(&key_path).unwrap(), None);
+
+        let key = [7u8; 32];
+        write_local_key(&key_path, &key).unwrap();
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(read_local_key(&key_path).unwrap(), Some(key.to_vec()));
+        assert!(write_local_key(&key_path, &key).is_err());
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_local_key(&key_path).is_err());
+
+        let short_path = base.join("short.key");
+        std::fs::write(&short_path, b"too-short").unwrap();
+        std::fs::set_permissions(&short_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_local_key(&short_path).is_err());
+
+        let link_path = base.join("link.key");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&key_path, &link_path).unwrap();
+        assert!(read_local_key(&link_path).is_err());
+        assert!(write_local_key(&link_path, &key).is_err());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_removes_only_db_files_and_local_key_without_following_child_symlinks() {
         use std::os::unix::fs::symlink;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -401,11 +484,13 @@ mod tests {
         std::fs::create_dir_all(root.join("db")).unwrap();
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(root.join("db/data"), b"private").unwrap();
+        std::fs::write(root.join(DATABASE_KEY_FILE), [1u8; 32]).unwrap();
         std::fs::write(target.join("keep"), b"safe").unwrap();
         symlink(&target, root.join("files")).unwrap();
         remove_session_data(&root, &home).unwrap();
         assert!(!root.join("db").exists());
         assert!(!root.join("files").exists());
+        assert!(!root.join(DATABASE_KEY_FILE).exists());
         assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"safe");
         assert!(remove_session_data(&root, &home).is_ok());
         let _ = std::fs::remove_dir_all(base);

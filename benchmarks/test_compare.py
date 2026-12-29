@@ -55,9 +55,28 @@ class ComparisonTests(unittest.TestCase):
     def test_early_exit(self):
         self.child.poll.return_value = 1
         self.assertEqual(compare.measure("rune", "demo", "ui", 3)["status"], "exited")
+        self.launch.assert_called_once()
+        self.assertEqual(
+            self.launch.call_args.args[0],
+            [str(compare.BINARIES["rune"]), "--demo"],
+        )
         self.capture.assert_not_called()
         self.child.terminate.assert_not_called()
         self.child.wait.assert_called_once()
+
+    def test_demo_flag_only_for_rune_demo(self):
+        self.child.poll.return_value = 1
+        compare.measure("rune", "empty", "ui", 3)
+        self.assertEqual(
+            self.launch.call_args.args[0],
+            [str(compare.BINARIES["rune"]), "--empty"],
+        )
+        for app in ("blood", "iced", "slint"):
+            compare.measure(app, "demo", "ui", 3)
+            self.assertEqual(
+                self.launch.call_args.args[0],
+                [str(compare.BINARIES[app])],
+            )
 
     def test_interrupt_escalates_and_reaps(self):
         self.sleep.side_effect = KeyboardInterrupt

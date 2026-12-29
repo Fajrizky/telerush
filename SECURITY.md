@@ -1,9 +1,11 @@
 # Account safety
 
-Only run `--login` from a source tree and native library you trust. The
-local build can access the app's Keychain entries after you choose to
-connect. Keep the build cache private. Verify unexpected Keychain prompts
-before granting access.
+Only launch Rune from a source tree and native library you trust. When
+launched without `--demo` (or with `--login`), Rune auto-connects to Telegram.
+Embedded builds do not touch macOS Keychain for API credentials or the local
+database key; unconfigured source builds may still read an existing API pair
+from Keychain. Keep the build cache private. Verify unexpected Keychain
+prompts before granting access.
 
 Treat a QR code as a temporary login credential. Never scan one from a
 report or another person's screen. Do not record or share the login window.
@@ -41,18 +43,19 @@ the TDLib database (`db/`) and local files (`files/`). Treat the entire
 directory as private, including downloaded files. The database key does
 not protect every file in this directory.
 
-The app stores its generated database key as `database-key` under the
-`io.github.fajrizky.telerush` Keychain service. Do not edit that item or
-replace it with your Telegram password. Losing the key can prevent the
-app from reopening the local database. Cancel stops the login attempt;
-it does not revoke an existing session.
+The app stores its generated database key in
+`~/Library/Application Support/TeleRush/database.key` with `0o600` permissions
+and `O_NOFOLLOW_ANY`. Do not edit that file or replace it with your Telegram
+password. Losing the key can prevent the app from reopening the local
+database. Cancel stops the login attempt; it does not revoke an existing
+session.
 
 After TDLib accepts logout and reports `authorizationStateClosed`, Rune
-irreversibly removes the contents of `db/` and `files/` and deletes
-`database-key`. The TeleRush parent folder is retained. If local cleanup
-fails, the app reports that logout was confirmed but cleanup was incomplete;
-do not assume local session data was removed. `api-credentials` and legacy
-`api-id` / `api-hash` Keychain items are deliberately retained.
+irreversibly removes the contents of `db/`, `files/`, and `database.key`.
+The TeleRush parent folder is retained. If local cleanup fails, the app
+reports that logout was confirmed but cleanup was incomplete; do not assume
+local session data was removed. `api-credentials` and legacy `api-id` /
+`api-hash` Keychain items are deliberately retained.
 
 ## Live conversations and files
 

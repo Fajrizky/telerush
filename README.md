@@ -16,7 +16,7 @@ We are testing four native Apple Silicon prototypes side by side. The leading bu
 </div>
 
 > [!NOTE]
-> TeleRush is an unofficial, experimental project. When you open any of the four demos, it runs 100% offline with fake chats (1,000 chats × 100,000 messages each) so you can click around safely without touching a real account. Only the Rune build has an optional `--login` mode for testing with a real Telegram account.
+> TeleRush is an unofficial, experimental project. Blood, Iced, and Slint open 100% offline with fake chats (1,000 chats × 100,000 messages each). Rune opens directly to its Telegram login/chat window and auto-connects when launched normally; pass `--demo` to Rune to explore the offline fake-chat sandbox instead.
 
 ## Why TeleRush
 
@@ -24,7 +24,7 @@ We are testing four native Apple Silicon prototypes side by side. The leading bu
 | --- | --- |
 | Measure RAM instead of guessing | We built four native Apple Silicon prototypes against the exact same fake chat history and ran 176 timed launches. Rust + Rune + TDLib leads at 58 MiB, which is 37 MiB lighter than the Slint prototype on the same screen. |
 | Made to read like a transcript | Steady left edge, calm light and dark macOS colors, one teal accent for focus and selection, 44 × 44 pt buttons with VoiceOver labels, and full keyboard control. |
-| Safe offline sandbox by default | Demo mode never touches the network, so you can explore layouts, search, drafts, and shortcuts risk-free. Real Telegram access only turns on if you explicitly pass `--login` to Rune. |
+| Safe offline sandbox | Blood, Iced, and Slint run offline only. Rune supports an explicit `--demo` flag for fake local chats, while normal launch opens directly into live login/chat. |
 | See what the app is using | Press `Cmd+Shift+D` in Rune to open Resources & Diagnostics. It shows live CPU, RAM, and disk numbers while you want them, and stops polling completely when you close or pause it. |
 
 ## Benchmarks
@@ -59,12 +59,12 @@ Demo mode and live Telegram mode stay completely separate. Messages from a real 
 
 ```mermaid
 flowchart LR
-    subgraph Demo["Offline Demo (Default)"]
-        A["Run any prototype<br/>(no flags)"] --> B["Fake local chats<br/>(1,000 chats, no network)"] --> C["macOS Demo Window"]
+    subgraph Demo["Offline Demo (--demo on Rune)"]
+        A["Run demo prototype<br/>(or telerush-rune --demo)"] --> B["Fake local chats<br/>(1,000 chats, no network)"] --> C["macOS Demo Window"]
     end
 
-    subgraph Live["Live Account (Rune Only)"]
-        D["Run telerush-rune --login"] --> E["Local TDLib 1.8.72<br/>+ macOS Keychain"] --> F["Telegram Servers"] --> G["Live Inbox Window"]
+    subgraph Live["Live Account (Rune Default)"]
+        D["Run TeleRush / telerush-rune"] --> E["Local TDLib 1.8.72<br/>+ local database.key"] --> F["Telegram Servers"] --> G["Live Inbox Window"]
     end
 ```
 
@@ -72,7 +72,7 @@ Here is how the four prototypes compare today:
 
 | Prototype | Built with | Sidebar | Drafts | Modes |
 | --- | --- | --- | --- | --- |
-| [Rune](prototypes/rune/Cargo.toml) | Rust + Rune | Virtualized (renders visible rows) | Saved per chat | Offline demo and opt-in `--login` |
+| [Rune](prototypes/rune/Cargo.toml) | Rust + Rune | Virtualized (renders visible rows) | Saved per chat | Live login (default) and `--demo` |
 | [Blood](prototypes/blood/README.md) | Blood (`ui.app`, Clang 16+) | 1,000 buttons (all created up front) | Cleared when switching | Offline demo only |
 | [Iced](prototypes/iced/README.md) | Rust + Iced 0.14 (`tiny-skia`) | Scrolling list | Cleared when switching | Offline demo only |
 | [Slint](prototypes/slint/README.md) | Rust + Slint 1.19.1 (`winit` + `FemtoVG`) | Scrolling list | Cleared when switching | Offline demo only (see Slint license note) |
@@ -128,9 +128,9 @@ Commands here use `--offline --locked` once Cargo dependencies are cached locall
 cargo fetch --locked --manifest-path prototypes/rune/Cargo.toml
 cargo fetch --locked --manifest-path fixtures/Cargo.toml
 
-# Build and launch Rune offline:
+# Build and launch Rune offline demo:
 cargo build --offline --locked --release --manifest-path prototypes/rune/Cargo.toml
-./prototypes/rune/target/release/telerush-rune
+./prototypes/rune/target/release/telerush-rune --demo
 ```
 
 Want to try the other stacks? Check out [Blood](prototypes/blood/README.md), [Iced](prototypes/iced/README.md), or [Slint](prototypes/slint/README.md).
@@ -139,26 +139,27 @@ Want to try the other stacks? Check out [Blood](prototypes/blood/README.md), [Ic
 
 | Flag | What happens |
 | --- | --- |
-| `(no flags)` | Opens the offline demo with 1,000 fake chats (100,000 messages each, 256 shown at a time). |
+| `(no flags)` | On Blood, Iced, and Slint, opens the offline demo. On Rune, opens directly to login/chat and auto-connects (same as `--login`). |
+| `--demo` | On Rune, opens the offline demo with 1,000 fake chats (100,000 messages each, 256 shown at a time). |
 | `--empty` | Opens a blank 1000 × 700 window for baseline memory checks (works on all four prototypes). |
 | `--tdlib-check` | Runs a quick offline TDLib `getTextEntities` parser test without opening a window (needs the [local TDLib build](native/tdlib/README.md)). |
 | `--tdlib` | Runs `--tdlib-check` first, then opens the offline demo. Still no Telegram login. |
-| `--login` | Opens Rune's separate login window for a real Telegram account (Rune only). |
+| `--login` | Explicitly opens Rune's login/chat window (now the default when launched with no flags). |
 
 ## Trying your real Telegram account
 
 > [!CAUTION]
-> `--login` connects to your real Telegram account. Messages and files you send go to real people, and loading history or media uses your network connection (or mobile data). If you just want to explore the UI, run the binary without flags.
+> Launching Rune without `--demo` connects to your real Telegram account. Messages and files you send go to real people, and loading history or media uses your network connection (or mobile data). If you just want to explore the UI, pass `--demo`.
 
 1. Build Rune as shown above and set up the [local TDLib library](native/tdlib/README.md). Confirm it works with `./prototypes/rune/target/release/telerush-rune --tdlib-check` (this does not connect to Telegram).
 2. Packaged builds include TeleRush's application API pair at build time. Source builds can reuse an existing API pair stored in Keychain; without either one, that build will not connect.
-3. Open the separate login window:
+3. Open TeleRush (or run `./prototypes/rune/target/release/telerush-rune`):
 
    ```sh
-   ./prototypes/rune/target/release/telerush-rune --login
+   ./prototypes/rune/target/release/telerush-rune
    ```
 
-4. Click **Connect**. An embedded build uses its built-in pair without reading API credentials from Keychain. If you already signed in before, your session may reopen without needing a new QR scan.
+4. Rune connects automatically on launch. An embedded build uses its built-in pair without reading API credentials from Keychain, and stores the TDLib database key locally at `~/Library/Application Support/TeleRush/database.key` (`0600`) so no Keychain prompt is needed for the database key. If you already signed in before, your session may reopen without needing a new QR scan.
 5. If a QR code appears, open Telegram on your phone, go to **Settings > Devices > Link Desktop Device**, and scan it. If you use two-step verification, enter your password only inside the password field. Never share a login QR code or screenshot.
 
 Closing the window keeps your session ready for next time. Logging out only confirms that TeleRush cleared things locally; it cannot guarantee the session is revoked on Telegram's servers. Check **Settings > Devices** on your phone and end any leftover TeleRush session there (even if you cancelled a QR scan). Take a quick look at [SECURITY.md](SECURITY.md) before testing and [PRIVACY.md](PRIVACY.md) for how local storage, logout cleanup, and notifications work.

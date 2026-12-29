@@ -1,7 +1,7 @@
 # Privacy
 
-TeleRush is an unofficial, experimental Telegram client. The Rune `--login`
-prototype communicates with Telegram after you choose to connect. Telegram
+TeleRush is an unofficial, experimental Telegram client. Launching Rune
+without `--demo` (or with `--login`) connects automatically to Telegram. Telegram
 handles the account, network traffic, and server-side data; TeleRush is not
 Telegram and is not endorsed by Telegram. Review Telegram's terms and privacy
 information before use. This notice is not a claim of legal or terms
@@ -25,8 +25,9 @@ The Rune login worker stores TDLib database data in
 `~/Library/Application Support/TeleRush/db/` and local TDLib files in
 `~/Library/Application Support/TeleRush/files/`. These can include
 authentication/session data and downloaded content. The database key is stored
-in macOS Keychain as `database-key`; do not assume this protects every file in
-Application Support. Treat the directory and Keychain items as private.
+locally in `~/Library/Application Support/TeleRush/database.key` with `0o600`
+permissions and `O_NOFOLLOW_ANY`; do not assume this protects every file in
+Application Support. Treat the directory as private.
 
 The Rune prototype stores UI preferences (appearance, text size, message
 density, sidebar width, and send shortcut) in
@@ -42,7 +43,7 @@ logged to disk, and no polling runs while the panel is closed or in `--empty`
 mode.
 
 After TDLib accepts logout and reports a closed authorization state, Rune
-deletes the contents of `db/` and `files/` and removes `database-key`. It
+deletes the contents of `db/`, `files/`, and `database.key`. It
 retains the parent TeleRush directory and API credential Keychain items.
 Cleanup can fail; the app reports incomplete cleanup, so do not assume data was
 removed in that case. Logout is local and does not guarantee that a Telegram

@@ -247,6 +247,93 @@ Load command 2
             package.package(args)
         self.assertFalse(Path(args.output).exists())
 
+    def test_resolve_sdk_and_min_os_overrides(self):
+        self.assertEqual(package.resolve_sdk(), package.SDK)
+        self.assertEqual(package.resolve_sdk("/custom/MacOSX15.sdk"), "/custom/MacOSX15.sdk")
+        with patch.object(package, "run", return_value="/Library/SDKs/MacOSX15.2.sdk\n") as run:
+            self.assertEqual(package.resolve_sdk("auto"), "/Library/SDKs/MacOSX15.2.sdk")
+        run.assert_called_once_with(["/usr/bin/xcrun", "--show-sdk-path"])
+
+        env = package.build_env(self.root, sdk="/custom/MacOSX15.sdk", min_os="14.0")
+        self.assertEqual(env["SDKROOT"], "/custom/MacOSX15.sdk")
+        self.assertEqual(env["MACOSX_DEPLOYMENT_TARGET"], "14.0")
+        self.assertEqual(package.info_plist(min_os="14.0")["LSMinimumSystemVersion"], "14.0")
+        with self.assertRaises(ValueError):
+            package.parse_version("invalid")
+
+        native = self.file("app/Contents/MacOS/main")
+        app = self.root / "app"
+        with patch.object(package, "native_info", return_value=([], [], ["14.0"])), \
+                patch.object(package, "run", return_value="arm64\n"):
+            package.validate_native(native, app, min_os="14.0")
+        with patch.object(package, "native_info", return_value=([], [], ["15.0"])), \
+                patch.object(package, "run", return_value="arm64\n"):
+            with self.assertRaisesRegex(ValueError, "Deployment minimum exceeds 14.0"):
+                package.validate_native(native, app, min_os="14.0")
+
+    def test_create_dmg_stages_app_and_applications_symlink(self):
+        app = self.root / "TeleRush.app"
+        self.file("TeleRush.app/Contents/MacOS/" + package.EXECUTABLE, b"bin")
+        dmg = self.root / "TeleRush-v0.1.0-alpha-arm64.dmg"
+        observed = {}
+
+        def fake_run(args, **kwargs):
+            observed["args"] = [str(a) for a in args]
+            stage = Path(args[args.index("-srcfolder") + 1])
+            observed["has_app"] = (stage / "TeleRush.app/Contents/MacOS/TeleRush").is_file()
+            apps_link = stage / "Applications"
+            observed["has_link"] = apps_link.is_symlink() and os.readlink(apps_link) == "/Applications"
+            dmg.write_bytes(b"synthetic-dmg")
+            return ""
+
+        with patch.object(package, "run", side_effect=fake_run):
+            result = package.create_dmg(app, dmg)
+        self.assertEqual(result, dmg)
+        self.assertTrue(observed["has_app"])
+        self.assertTrue(observed["has_link"])
+        self.assertEqual(observed["args"][:4], ["/usr/bin/hdiutil", "create", "-volname", "TeleRush"])
+        self.assertIn("-ov", observed["args"])
+        self.assertEqual(observed["args"][observed["args"].index("-format") + 1], "UDZO")
+        self.assertEqual(observed["args"][-1], str(dmg))
+
+    def test_package_with_dmg_records_both_artifacts_in_checksums_and_manifest(self):
+        import json
+        binary = self.file("in/telerush-rune", b"bin")
+        tdlib = self.file("in/libtdjson.dylib", b"tdlib")
+        self.file("licenses/NOTICE", b"license-text")
+        out_dir = self.root / "pkg-out"
+
+        def fake_run(args, **kwargs):
+            cmd = [str(a) for a in args]
+            if cmd[0] == "/usr/bin/ditto":
+                Path(cmd[-1]).write_bytes(b"synthetic-zip")
+            elif cmd[0] == "/usr/bin/hdiutil":
+                Path(cmd[-1]).write_bytes(b"synthetic-dmg")
+            return ""
+
+        args = argparse.Namespace(
+            binary=str(binary), tdlib=str(tdlib),
+            licenses=str(self.root / "licenses"), library_dir=[],
+            output=str(out_dir), sdk="/Library/SDKs/MacOSX15.sdk",
+            min_os="14.0", tag="v0.1.0-alpha", dmg=True)
+        with patch.object(package, "copy_native_closure", return_value=[]), \
+                patch.object(package, "qa_app", return_value={"relocated_tdlib_check": "passed"}), \
+                patch.object(package, "native_manifest", return_value=[]), \
+                patch.object(package, "run", side_effect=fake_run), \
+                patch("builtins.print"):
+            package.package(args)
+
+        zip_name = "TeleRush-v0.1.0-alpha-arm64.zip"
+        dmg_name = "TeleRush-v0.1.0-alpha-arm64.dmg"
+        checksums = (out_dir / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual(len(checksums), 2)
+        self.assertTrue(any(line.endswith(f"  {zip_name}") for line in checksums))
+        self.assertTrue(any(line.endswith(f"  {dmg_name}") for line in checksums))
+        manifest = json.loads((out_dir / "manifest.json").read_text())
+        self.assertEqual(manifest["minimum_os"], "14.0")
+        self.assertEqual(manifest["sdk"], "MacOSX15.sdk")
+        self.assertEqual([item["path"] for item in manifest["artifacts"]], [zip_name, dmg_name])
+
 
 if __name__ == "__main__":
     unittest.main()

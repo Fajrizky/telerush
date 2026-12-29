@@ -19,25 +19,60 @@ python3 -B release/licenses.py --output /path/to/new-license-evidence
 python3 -B release/build_tdlib.py --output /path/to/new-tdlib-build
 python3 -B release/package.py build \
   --api-credentials-file <private-file> \
+  --sdk auto \
+  --min-os 14.0 \
   --output /path/to/new-build-output
 python3 -B release/package.py package \
   --binary /path/to/new-build-output/target/aarch64-apple-darwin/release/telerush-rune \
   --tdlib /path/to/new-tdlib-build/build/libtdjson.dylib \
   --library-dir /opt/homebrew/opt/openssl@3/lib \
   --licenses /path/to/new-license-evidence \
+  --sdk auto \
+  --min-os 14.0 \
+  --dmg \
   --output /path/to/new-package-output
 ```
 
 The TDLib builder uses only the pinned, previously cached source; it does not
 download anything. Its output is rebuilt with source/debug prefix remapping.
 The packager copies it under the fixed loader filename. `--library-dir` can be
-repeated for additional explicit local dependency directories. The package
-output contains `TeleRush.app`, a ZIP archive, `manifest.json`, and
-`SHA256SUMS`. Verify a candidate bundle separately with:
+repeated for additional explicit local dependency directories. Passing `--dmg`
+also builds a compressed UDZO disk image (`TeleRush-<tag>-arm64.dmg`) with an
+`Applications` symlink using macOS `hdiutil`, and records both the `.zip` and
+`.dmg` in `SHA256SUMS` and `manifest.json`. Optional `--sdk auto` resolves the
+active Xcode SDK via `xcrun --show-sdk-path`, and `--min-os` sets
+`MACOSX_DEPLOYMENT_TARGET` and `LSMinimumSystemVersion` (omitting them keeps
+the local defaults defined in `package.py`). Verify a candidate bundle
+separately with:
 
 ```sh
-python3 -B release/package.py qa --app /path/to/new-package-output/TeleRush.app
+python3 -B release/package.py qa --app /path/to/new-package-output/TeleRush.app --min-os 14.0
 ```
+
+## Automated GitHub Releases
+
+Pushing a version tag (`v*`) runs `.github/workflows/release.yml` on Apple
+Silicon (`macos-15`):
+
+```sh
+git tag v0.1.0-alpha && git push origin v0.1.0-alpha
+```
+
+The workflow installs Homebrew `cmake`, `gperf`, and `openssl@3`, builds the
+pinned TDLib `v1.8.72` source with path-prefix remapping, builds and packages
+`TeleRush.app` with `--sdk auto --min-os 14.0 --dmg`, runs `package.py qa`,
+and publishes `TeleRush-<tag>-arm64.dmg`, `TeleRush-<tag>-arm64.zip`,
+`SHA256SUMS`, and `manifest.json` as a GitHub pre-release. It never runs
+`--login`.
+
+To embed application API credentials in automated releases, configure optional
+repository secrets `TELERUSH_API_ID` and `TELERUSH_API_HASH`. When set, the
+workflow writes them to a temporary `0600` file outside the repository during
+the build step and removes it in an `if: always()` cleanup step. Without those
+secrets, the workflow still builds an unconfigured alpha binary. Because builds
+are ad-hoc signed and not notarized, users opening the `.dmg` on macOS may
+need to right-click `TeleRush.app` and choose **Open**, or run
+`xattr -cr /Applications/TeleRush.app`.
 
 The build uses the SDK path and deployment target defined in `package.py`.
 Missing cached inputs or SDK block the workflow; do not work around this by
