@@ -10,7 +10,7 @@ the task calls for parity across implementations.
 | Change | Start here | Preserve |
 |---|---|---|
 | Synthetic history | [Rust fixtures](fixtures/src/lib.rs) and [porting contract](fixtures/README.md) | Match the Blood generator and sample vectors. Generate only the requested window. |
-| Desktop behavior | `prototypes/{rune,iced,slint}/src/` or `prototypes/blood/app/` | Keep the blank `--empty` benchmark separate from a user's empty inbox. |
+| Desktop behavior | `app/src/`, `prototypes/{iced,slint}/src/`, or `prototypes/blood/app/` | Keep the blank `--empty` benchmark separate from a user's empty inbox. |
 | TDLib check | [Rust probe](native/tdlib/probe.rs), [Blood bridge](prototypes/blood/app/tdlib_probe.c), [Python smoke test](native/tdlib/smoke.py) | Keep the same synthetic request and expected response across languages. |
 | Measurements | [Runner](benchmarks/compare.py) and [sampler](benchmarks/sample.py) | Preserve historical results. Record new runs separately. |
 

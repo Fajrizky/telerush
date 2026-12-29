@@ -953,7 +953,12 @@ dependencies = [
  "security-framework",
  "serde_json",
  "telerush-fixtures",
+ "telerush-tdlib",
 ]
+
+[[package]]
+name = "telerush-tdlib"
+version = "0.1.0"
 
 [[package]]
 name = "tokio"

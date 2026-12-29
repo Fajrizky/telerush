@@ -5,8 +5,7 @@ use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::OnceLock;
 
-#[path = "../../../../native/tdlib/library_path.rs"]
-mod library_path;
+use telerush_tdlib::library_path;
 
 const LOAD: &str = "Check the local TDLib 1.8.72 build.";
 const FAILED: &str = "TDLib could not start securely.";

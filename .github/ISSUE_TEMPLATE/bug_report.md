@@ -14,7 +14,7 @@ assignees: ""
 
 ## Affected area
 
-Which prototype or component is affected? (e.g. `prototypes/rune`, `prototypes/iced`, `prototypes/slint`, `prototypes/blood`, `fixtures`, `benchmarks`, `release`)
+Which app, prototype, or component is affected? (e.g. `app`, `native/tdlib`, `prototypes/iced`, `prototypes/slint`, `prototypes/blood`, `fixtures`, `benchmarks`, `release`)
 
 ## Environment
 

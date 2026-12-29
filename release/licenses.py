@@ -105,7 +105,7 @@ def cargo(root, command, extra, target=TARGET):
     if command in {"metadata", "tree"}:
         extra = [target if value == TARGET else value for value in extra]
     args = ["cargo", command, "--locked", "--offline", "--manifest-path",
-            str(root / "prototypes/rune/Cargo.toml"), *extra]
+            str(root / "app/Cargo.toml"), *extra]
     try:
         result = subprocess.run(args, cwd=root, capture_output=True, text=True,
                                 check=False, timeout=120)
@@ -139,7 +139,7 @@ def trusted_source(package, root, cargo_home):
     path = Path(package["manifest_path"]).absolute().parent
     source = package.get("source")
     if source is None:
-        if path not in {root / "prototypes/rune", root / "fixtures"}:
+        if path not in {root / "app", root / "fixtures", root / "native/tdlib"}:
             raise LicenseError("unexpected local dependency: " + package["name"])
         safe_relative(path, root)
         return path, root, "project:" + path.relative_to(root).as_posix()

@@ -4,7 +4,7 @@ Describe what changed and why. Link any related issues.
 
 ## Affected area
 
-- [ ] `prototypes/rune`
+- [ ] `app` (Rune desktop app)
 - [ ] `prototypes/iced`
 - [ ] `prototypes/slint`
 - [ ] `prototypes/blood`

@@ -143,10 +143,14 @@ mod tests {
 
     #[test]
     fn developer_prototypes_keep_fixed_cache_path() {
-        for prototype in ["rune", "iced", "slint"] {
-            let executable = PathBuf::from(format!(
-                "/source/prototypes/{prototype}/target/debug/telerush-{prototype}"
-            ));
+        let paths = [
+            "/source/app/target/debug/telerush-rune".to_owned(),
+            "/source/prototypes/rune/target/debug/telerush-rune".to_owned(),
+            "/source/prototypes/iced/target/debug/telerush-iced".to_owned(),
+            "/source/prototypes/slint/target/debug/telerush-slint".to_owned(),
+        ];
+        for exe in paths {
+            let executable = PathBuf::from(exe);
             assert_eq!(
                 resolve(&executable, Some(Path::new("/source")), unchanged),
                 Some(Path::new("/source/native/tdlib/.cache/build-1.8.72").join(LIBRARY))

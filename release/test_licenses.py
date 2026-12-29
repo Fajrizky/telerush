@@ -142,14 +142,15 @@ class LicenseTests(unittest.TestCase):
                                      "crates/dummy/NOTICE.txt"})
 
     def test_local_project_license(self):
-        path = self.root / "prototypes/rune"
-        path.mkdir(parents=True)
         (self.root / "LICENSE").write_text("project license")
-        self.package.update(source=None, manifest_path=str(path / "Cargo.toml"), license=None)
-        record, files = self.evidence()
-        self.assertEqual(record["source_id"], "project:prototypes/rune")
-        self.assertEqual(record["spdx"], "Apache-2.0")
-        self.assertEqual(files, [("LICENSE", b"project license")])
+        for rel in ("app", "fixtures", "native/tdlib"):
+            path = self.root / rel
+            path.mkdir(parents=True, exist_ok=True)
+            self.package.update(source=None, manifest_path=str(path / "Cargo.toml"), license=None)
+            record, files = self.evidence()
+            self.assertEqual(record["source_id"], f"project:{rel}")
+            self.assertEqual(record["spdx"], "Apache-2.0")
+            self.assertEqual(files, [("LICENSE", b"project license")])
 
     def test_offline_locked_cargo_flags(self):
         with patch.object(licenses.subprocess, "run") as run:
@@ -194,10 +195,10 @@ class LicenseTests(unittest.TestCase):
 
     def test_linux_generate_passes_target_to_cargo_and_manifest(self):
         (self.root / "LICENSE").write_text("project license\n")
-        (self.root / "prototypes/rune").mkdir(parents=True)
+        (self.root / "app").mkdir(parents=True)
         package = dict(self.package, name="telerush-rune", version="0.1.0",
                        source=None, license="Apache-2.0",
-                       manifest_path=str(self.root.resolve() / "prototypes/rune/Cargo.toml"))
+                       manifest_path=str(self.root.resolve() / "app/Cargo.toml"))
         td = self.root / "native/tdlib/.cache/td-1.8.72"
         td.mkdir(parents=True)
         (td / "LICENSE_1_0.txt").write_text("synthetic TDLib license\n")

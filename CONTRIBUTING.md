@@ -36,21 +36,21 @@ change the formula, update both the Rust and Blood sample tests.
 ## Build one prototype
 
 The desktop comparison targets Apple Silicon. Use Xcode Command Line Tools
-and a local dependency cache. For Rust, set `app` to `rune`, `iced` or `slint`.
-Each prototype has its own manifest and lockfile.
+and a local dependency cache. For the main Rune desktop app, run the commands
+from `app/`. For the comparison prototypes, set `proto` to `iced` or `slint`
+and run from `prototypes/$proto`.
 
 ```sh
-app=rune
 (
   set -e
-  cd "prototypes/$app"
+  cd app
   cargo fmt --check
   cargo test --offline --locked
   cargo build --offline --locked --release
 )
 ```
 
-Launch the demo with `./prototypes/$app/target/release/telerush-$app`.
+Launch the demo with `./app/target/release/telerush-rune --demo`.
 If Cargo reports zero tests, record that result and verify the behavior in
 the running app. A successful build alone does not test the interface.
 

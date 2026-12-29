@@ -62,7 +62,7 @@ def new_output(path):
 def build_command(output):
     return ["cargo", "build", "--offline", "--locked", "--release",
             "--target", "aarch64-apple-darwin", "--manifest-path",
-            str(ROOT / "prototypes/rune/Cargo.toml"),
+            str(ROOT / "app/Cargo.toml"),
             "--target-dir", str(output / "target")]
 
 

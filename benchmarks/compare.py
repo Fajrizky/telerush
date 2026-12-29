@@ -19,10 +19,11 @@ from sample import capture, parse_footprint, parse_ps
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent / "prototypes"
 BINARIES = {
-    name: ROOT / name / "target" / "release" / f"telerush-{name}"
-    for name in ("rune", "iced", "slint")
+    "rune": HERE.parent / "app" / "target" / "release" / "telerush-rune",
+    "iced": ROOT / "iced" / "target" / "release" / "telerush-iced",
+    "slint": ROOT / "slint" / "target" / "release" / "telerush-slint",
+    "blood": ROOT / "blood/.cache/telerush-blood",
 }
-BINARIES["blood"] = ROOT / "blood/.cache/telerush-blood"
 MODES = ("empty", "demo")
 VARIANTS = ("ui", "tdlib")
 METRICS = ("physical_footprint_bytes", "ps_rss_kib", "ps_cpu_pct")

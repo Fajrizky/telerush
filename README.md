@@ -6,11 +6,11 @@
   <img alt="TeleRush" src="docs/branding/telerush-wordmark-light.svg" width="320">
 </picture>
 
-**Calm speed for Telegram on macOS.**
+**A calmer Telegram client for desktop.**
 
-An unofficial, lightweight native client for Telegram — *read like a transcript, run like native*.
+An unofficial, lightweight desktop client project for Telegram, built around native UI prototypes and shared synthetic chat data.
 
-We test four native Apple Silicon prototypes side by side against the same synthetic history. The leading build (Rust + Rune + TDLib) opens a 100,000-message chat demo at a **58 MiB** median physical footprint across 176 launches.
+We compare four native desktop prototypes against the same synthetic history. In the Apple Silicon macOS benchmark, the leading build (Rust + Rune + TDLib) opens a 100,000-message chat demo at a **58 MiB** median physical footprint across 176 launches.
 
 [![Status: early alpha](https://img.shields.io/badge/status-early%20alpha-505D5C?style=flat-square)](#status-and-license)
 [![Platform: macOS · Linux · Windows](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-00695F?style=flat-square)](#status-and-license)
@@ -19,10 +19,30 @@ We test four native Apple Silicon prototypes side by side against the same synth
 
 [Why TeleRush](#why-telerush) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Inside Rune](#inside-the-rune-app) · [Quick start](#quick-start) · [Live login](#trying-your-real-telegram-account) · [Roadmap](#where-the-project-is-headed)
 
+[English](README.md) · [Bahasa Indonesia](README.id.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md)
+
 </div>
 
 > [!NOTE]
-> TeleRush is an unofficial, experimental project. Blood, Iced, and Slint open 100% offline with fake chats (1,000 chats × 100,000 messages each). Rune opens directly to its Telegram login/chat window and auto-connects when launched normally; pass `--demo` to Rune to explore the offline fake-chat sandbox instead.
+> TeleRush is an unofficial, experimental desktop project comparing four native UI prototypes. No production toolkit has been selected, and platform support varies by prototype. For a safe first look, run Rune with `--demo`; launching Rune without that flag can connect to a real Telegram account.
+
+## Quick start
+
+This is the **macOS Apple Silicon quick-start path for Rune**, not a universal desktop build command. It requires Xcode Command Line Tools and a current Rust toolchain. Linux and Windows release artifacts are experimental; see [Status and license](#status-and-license) for their scope.
+
+Commands here use `--offline --locked` once Cargo dependencies are cached locally. On a brand-new machine, download the locked dependencies first, then build and open Rune offline:
+
+```sh
+# First time only (caches locked Cargo dependencies):
+cargo fetch --locked --manifest-path app/Cargo.toml
+cargo fetch --locked --manifest-path fixtures/Cargo.toml
+
+# Build and launch Rune offline demo:
+cargo build --offline --locked --release --manifest-path app/Cargo.toml
+./app/target/release/telerush-rune --demo
+```
+
+Want to try the other stacks? Check out [Blood](prototypes/blood/README.md), [Iced](prototypes/iced/README.md), or [Slint](prototypes/slint/README.md).
 
 ## Why TeleRush
 
@@ -55,7 +75,7 @@ Bars show the full chat demo with TDLib loaded (`58`, `60`, `71`, `95` MiB). The
 | Rust + Iced | 64 | 65 | 69 | 71 | `███████░░░` 71 MiB |
 | Rust + Slint | 85 | 87 | 94 | 95 | `█████████░` 95 MiB |
 
-We ran these numbers on an Apple Silicon Mac (arm64, macOS 27.2.1) with a 1000 × 700 window across 176 launches (1 warmup and 10 measured runs per row). TDLib mode loads `libtdjson` 1.8.72 and runs a quick text-parser check (`getTextEntities`).
+These are **Apple Silicon macOS measurements**, not cross-platform results. We ran them on an arm64 Mac (macOS 27.2.1) with a 1000 × 700 window across 176 launches (1 warmup and 10 measured runs per row). TDLib mode loads `libtdjson` 1.8.72 and runs a quick text-parser check (`getTextEntities`).
 
 One honest caveat: these numbers measure macOS *physical footprint* (the real memory cost reported for a single process) about 3 seconds after launch. They do not yet tell us about long-term idle RAM, startup speed, scrolling smoothness, or real account syncing. That is why Rust + Rune + TDLib is our leading candidate, not the final pick yet. You can dig into the details in the [full benchmark report](benchmarks/2026-12-27-ram.md) and [benchmark protocol](benchmarks/README.md).
 
@@ -78,7 +98,7 @@ Here is how the four prototypes compare today:
 
 | Prototype | Built with | Sidebar | Drafts | Modes |
 | --- | --- | --- | --- | --- |
-| [Rune](prototypes/rune/Cargo.toml) | Rust + Rune | Virtualized (renders visible rows) | Saved per chat | Live login (default) and `--demo` |
+| [Rune](app/Cargo.toml) | Rust + Rune | Virtualized (renders visible rows) | Saved per chat | Live login (default) and `--demo` |
 | [Blood](prototypes/blood/README.md) | Blood (`ui.app`, Clang 16+) | 1,000 buttons (all created up front) | Cleared when switching | Offline demo only |
 | [Iced](prototypes/iced/README.md) | Rust + Iced 0.14 (`tiny-skia`) | Scrolling list | Cleared when switching | Offline demo only |
 | [Slint](prototypes/slint/README.md) | Rust + Slint 1.19.1 (`winit` + `FemtoVG`) | Scrolling list | Cleared when switching | Offline demo only (see Slint license note) |
@@ -124,46 +144,17 @@ Here is how Rune arranges its three-pane window on macOS:
 | `Cmd+Shift+D` | Toggle Resources & Diagnostics |
 | `Escape` | Close the open dialog, viewer, confirmation, Settings, or Diagnostics |
 
-## Quick start
-
-You need an Apple Silicon Mac with Xcode Command Line Tools and a current Rust toolchain.
-
-Commands here use `--offline --locked` once Cargo dependencies are cached locally. On a brand-new machine, download the locked dependencies first, then build and open Rune offline:
-
-```sh
-# First time only (caches locked Cargo dependencies):
-cargo fetch --locked --manifest-path prototypes/rune/Cargo.toml
-cargo fetch --locked --manifest-path fixtures/Cargo.toml
-
-# Build and launch Rune offline demo:
-cargo build --offline --locked --release --manifest-path prototypes/rune/Cargo.toml
-./prototypes/rune/target/release/telerush-rune --demo
-```
-
-Want to try the other stacks? Check out [Blood](prototypes/blood/README.md), [Iced](prototypes/iced/README.md), or [Slint](prototypes/slint/README.md).
-
-### Useful flags
-
-| Flag | What happens |
-| --- | --- |
-| `(no flags)` | On Blood, Iced, and Slint, opens the offline demo. On Rune, opens directly to login/chat and auto-connects (same as `--login`). |
-| `--demo` | On Rune, opens the offline demo with 1,000 fake chats (100,000 messages each, 256 shown at a time). |
-| `--empty` | Opens a blank 1000 × 700 window for baseline memory checks (works on all four prototypes). |
-| `--tdlib-check` | Runs a quick offline TDLib `getTextEntities` parser test without opening a window (needs the [local TDLib build](native/tdlib/README.md)). |
-| `--tdlib` | Runs `--tdlib-check` first, then opens the offline demo. Still no Telegram login. |
-| `--login` | Explicitly opens Rune's login/chat window (now the default when launched with no flags). |
-
 ## Trying your real Telegram account
 
 > [!CAUTION]
 > Launching Rune without `--demo` connects to your real Telegram account. Messages and files you send go to real people, and loading history or media uses your network connection (or mobile data). If you just want to explore the UI, pass `--demo`.
 
-1. Build Rune as shown above and set up the [local TDLib library](native/tdlib/README.md). Confirm it works with `./prototypes/rune/target/release/telerush-rune --tdlib-check` (this does not connect to Telegram).
+1. Build Rune as shown above and set up the [local TDLib library](native/tdlib/README.md). Confirm it works with `./app/target/release/telerush-rune --tdlib-check` (this does not connect to Telegram).
 2. Packaged builds include TeleRush's application API pair at build time. Source builds can reuse an existing API pair stored in Keychain; without either one, that build will not connect.
-3. Open TeleRush (or run `./prototypes/rune/target/release/telerush-rune`):
+3. Open TeleRush (or run `./app/target/release/telerush-rune`):
 
    ```sh
-   ./prototypes/rune/target/release/telerush-rune
+   ./app/target/release/telerush-rune
    ```
 
 4. Rune connects automatically on launch. An embedded build uses its built-in pair without reading API credentials from Keychain, and stores the TDLib database key locally at `~/Library/Application Support/TeleRush/database.key` (`0600`) so no Keychain prompt is needed for the database key. If you already signed in before, your session may reopen without needing a new QR scan.
@@ -185,6 +176,17 @@ File size checks happen before upload: up to 10 MiB for JPEG/PNG photos and 20 M
 Desktop notifications are optional and only appear while TeleRush is open. Alerts hide the sender, chat, and message text. If macOS blocks the banner, check Focus and System Settings > Notifications. Local AppleScript notifications may show up under Script Editor instead of TeleRush.
 
 </details>
+
+## Useful flags
+
+| Flag | What happens |
+| --- | --- |
+| `(no flags)` | On Blood, Iced, and Slint, opens the offline demo. On Rune, opens directly to login/chat and auto-connects (same as `--login`). |
+| `--demo` | On Rune, opens the offline demo with 1,000 fake chats (100,000 messages each, 256 shown at a time). |
+| `--empty` | Opens a blank 1000 × 700 window for baseline memory checks (works on all four prototypes). |
+| `--tdlib-check` | Runs a quick offline TDLib `getTextEntities` parser test without opening a window (needs the [local TDLib build](native/tdlib/README.md)). |
+| `--tdlib` | Runs `--tdlib-check` first, then opens the offline demo. Still no Telegram login. |
+| `--login` | Explicitly opens Rune's login/chat window (now the default when launched with no flags). |
 
 ## Project layout & local checks
 
@@ -247,7 +249,7 @@ Check [ROADMAP.md](ROADMAP.md) for the full plan, [CONTRIBUTING.md](CONTRIBUTING
 
 TeleRush is an early alpha, experimental project. GitHub Releases bundle artifacts across three platforms:
 
-- **macOS (Apple Silicon, primary benchmarked platform):** `TeleRush-<tag>-arm64.dmg` and `TeleRush-<tag>-arm64.zip` containing `TeleRush.app` (`io.github.fajrizky.telerush`). Builds are ad-hoc signed for personal testing — not Developer ID signed or notarized by Apple.
+- **macOS (Apple Silicon, primary benchmarked platform):** `TeleRush-<tag>-arm64.dmg` and `TeleRush-<tag>-arm64.zip` containing `TeleRush.app` (`io.github.fajrizky.telerush`). Builds are ad-hoc signed for personal testing, not Developer ID signed or notarized by Apple.
 - **Linux (`x86_64`, early/experimental):** `TeleRush-<tag>-linux-x86_64.tar.gz` (`telerush-rune` + `libtdjson.so`).
 - **Windows (`x86_64`, early/experimental):** `TeleRush-<tag>-windows-x86_64.zip` (`telerush-rune.exe` + `tdjson.dll`).
 

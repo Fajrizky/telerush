@@ -12,7 +12,7 @@ What problem does this solve, or what workflow does it improve?
 
 ## Affected area
 
-Which prototype or component does this apply to? (e.g. `prototypes/rune`, `fixtures`, `benchmarks`, `release`, documentation)
+Which app, prototype, or component does this apply to? (e.g. `app`, `native/tdlib`, `fixtures`, `benchmarks`, `release`, documentation)
 
 ## Proposed behavior
 

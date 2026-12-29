@@ -10,7 +10,8 @@ getrandom = "0.3.4"
 libloading = "0.8.9"
 qrcode = { version = "0.14.1", default-features = false }
 serde_json = "1"
-telerush-fixtures = { path = "../../fixtures" }
+telerush-fixtures = { path = "../fixtures" }
+telerush-tdlib = { path = "../native/tdlib" }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "af49a224e16fad034922577be99133cbd6668c7f", default-features = false, features = [
     "accessibility", "desktop-shell", "text-full", "text-edit", "virtual-list",
 ] }
