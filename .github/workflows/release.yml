@@ -243,6 +243,10 @@ jobs:
       - name: Install gperf
         run: choco install gperf -y --no-progress
 
+      - name: Prepare vcpkg binary cache directory
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP "vcpkg-binary-cache") | Out-Null
+
       - name: Cache vcpkg binary packages
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
