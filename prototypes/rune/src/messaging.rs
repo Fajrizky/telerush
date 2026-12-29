@@ -50,6 +50,11 @@ pub enum Request {
         chat: i64,
         message: i64,
     },
+    Forward {
+        from_chat: i64,
+        message_id: i64,
+        to_chat: i64,
+    },
     Typing(i64),
     Read {
         chat: i64,

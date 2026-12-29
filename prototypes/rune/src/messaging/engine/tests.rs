@@ -590,3 +590,19 @@ fn pinned_message_loads_and_clears_on_unpin() {
     e.published = None;
     assert!(e.snapshot().unwrap().pinned_message.is_none());
 }
+
+#[test]
+fn forward_message_emits_forward_messages_request() {
+    let (mut e, hist) = opened();
+    e.update(&chat(2, 10));
+    page(&mut e, &hist, vec![message(1, 7)]);
+    e.request(Request::Forward {
+        from_chat: 1,
+        message_id: 7,
+        to_chat: 2,
+    });
+    let req = take(&mut e, "forwardMessages");
+    assert_eq!(req["from_chat_id"], 1);
+    assert_eq!(req["chat_id"], 2);
+    assert_eq!(req["message_ids"], json!([7]));
+}

@@ -598,6 +598,33 @@ impl Engine {
                     );
                 }
             }
+            Request::Forward {
+                from_chat,
+                message_id,
+                to_chat,
+            } => {
+                let valid = self.active == Some(from_chat)
+                    && self.messages.contains_key(&message_id)
+                    && self
+                        .chats
+                        .get(&to_chat)
+                        .is_some_and(|c| c.order > 0 && c.row.can_send);
+                if !valid {
+                    self.warn("Cannot forward message to this chat.");
+                } else {
+                    self.queue(
+                        "forward",
+                        json!({
+                            "@type":"forwardMessages",
+                            "chat_id":to_chat,
+                            "from_chat_id":from_chat,
+                            "message_ids":[message_id],
+                            "send_copy":false,
+                            "remove_caption":false
+                        }),
+                    );
+                }
+            }
             Request::Attach { chat, path, photo } => {
                 if !self.target(chat).is_some_and(|c| {
                     if photo {

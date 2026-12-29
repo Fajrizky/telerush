@@ -500,6 +500,7 @@ struct State {
     active_demo_topic: Option<usize>,
     demo_viewing_all: bool,
     demo_topic_drafts: HashMap<usize, TextEdit>,
+    forwarding: Option<(usize, String)>,
 }
 
 impl Default for State {
@@ -565,6 +566,7 @@ impl Default for State {
             active_demo_topic: None,
             demo_viewing_all: false,
             demo_topic_drafts: HashMap::new(),
+            forwarding: None,
         }
     }
 }
@@ -898,6 +900,7 @@ impl State {
         }
         self.active_demo_topic = None;
         self.demo_viewing_all = false;
+        self.forwarding = None;
         self.appearance_open = false;
         self.settings_open = false;
         self.settings_status = None;
@@ -971,6 +974,7 @@ impl State {
         }
         self.active_demo_topic = None;
         self.demo_viewing_all = false;
+        self.forwarding = None;
         self.draft = self.drafts.remove(&DEMO_COMMUNITY_CHAT).unwrap_or_default();
         self.composer_error = None;
         if let Some(tid) = prev {
@@ -1104,6 +1108,7 @@ impl State {
         if !body.is_empty() {
             menu = menu.item(PopupItem::new("copy", "Copy text"));
         }
+        menu = menu.item(PopupItem::new("forward", "Forward…"));
         if let Some(att) = &attachment {
             let _ = att;
             menu = menu.item(PopupItem::new("view", "View attachment"));
@@ -1134,6 +1139,10 @@ impl State {
                 "copy" => {
                     tx.copy(body_clone.clone());
                     s.copied_index = Some(index);
+                }
+                "forward" => {
+                    s.forwarding = Some((chat, body_clone.clone()));
+                    s.selected_message = None;
                 }
                 "edit" => s.start_edit(index, body_clone.clone(), tx),
                 "delete" => {
@@ -4737,6 +4746,55 @@ impl Style {
             .on_drop_files(State::on_drop_files)
             .child(header)
             .child(timeline);
+        if let Some((_, ref fwd_body)) = s.forwarding {
+            let body_for_send = fwd_body.clone();
+            let mut picker = col()
+                .key("forward-picker")
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .gap(6.0)
+                .fill(Color::srgb(self.side))
+                .border(1.0, Color::srgb(self.divider))
+                .on_escape(|s: &mut State, _| s.forwarding = None)
+                .child(self.name_text("Forward message to…", self.ink));
+            let mut row_btns = row().w_full().gap(6.0).flex_wrap();
+            for target in 0..8usize {
+                if demo_is_channel(target) || demo_is_community(target) {
+                    continue;
+                }
+                let label = chat_title_for(s, target);
+                let text_copy = body_for_send.clone();
+                row_btns = row_btns.child(
+                    row()
+                        .key(format!("forward-to-{target}"))
+                        .role("button")
+                        .label(format!("Forward to {label}"))
+                        .min_h(44.0)
+                        .px(10.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(Color::srgb(self.paper))
+                        .border(1.0, Color::srgb(self.divider))
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                        .on_press(move |s: &mut State| {
+                            s.sent.entry(target).or_default().push(SentMessage {
+                                text: format!("Forwarded: {text_copy}"),
+                                reply_to: None,
+                                attachment: None,
+                            });
+                            s.forwarding = None;
+                        })
+                        .child(self.meta_text(label, self.ink)),
+                );
+            }
+            picker = picker
+                .child(row_btns)
+                .child(self.button("Cancel", true, false, |s, _| s.forwarding = None));
+            pane = pane.child(picker);
+        }
         if let Some(url) = &s.confirm_link {
             pane = pane.child(
                 row()
@@ -5999,5 +6057,22 @@ mod tests {
         frame(&mut rt);
         assert!(rt.state.reply_to.is_some());
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
+
+    #[test]
+    fn forward_message_picker_dispatches_and_closes() {
+        let mut rt = demo(false, (1000.0, 700.0), false);
+        let bubble_key = format!("bubble-{}", HISTORY - 1);
+        let (x, y) = rt.find(&bubble_key).expect("missing latest bubble");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("forward")).unwrap();
+        frame(&mut rt);
+        assert!(rt.find("forward-picker").is_some());
+        rt.click("forward-to-1");
+        frame(&mut rt);
+        assert!(rt.find("forward-picker").is_none());
+        assert!(rt.state.sent[&1][0].text.starts_with("Forwarded: "));
     }
 }

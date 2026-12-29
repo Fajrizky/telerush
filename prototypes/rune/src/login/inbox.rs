@@ -100,6 +100,7 @@ pub(super) struct Inbox {
     editing_message: Option<(i64, i64)>,
     deleting_message: Option<(i64, i64)>,
     replying_to: Option<(i64, ReplyInfo)>,
+    forwarding: Option<(i64, i64, Arc<str>)>,
     confirm_url: Option<String>,
     info_open: bool,
     viewer_copied: bool,
@@ -772,6 +773,7 @@ impl Login {
         i.editing_message = None;
         i.deleting_message = None;
         i.replying_to = None;
+        i.forwarding = None;
         i.find_open = false;
         i.find = TextEdit::default();
         i.find_active = 0;
@@ -965,6 +967,7 @@ impl Login {
         if !copy_text.is_empty() {
             menu = menu.item(PopupItem::new("copy", "Copy text"));
         }
+        menu = menu.item(PopupItem::new("forward", "Forward…"));
         if let Some((status, downloadable)) = att_status {
             match status {
                 Transfer::Saved => {
@@ -1002,6 +1005,12 @@ impl Login {
                     tx.copy(copy_text.clone());
                     if let Step::Ready(i) = &mut s.step {
                         i.copied_msg = Some((chat, msg_id));
+                    }
+                }
+                "forward" => {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.forwarding = Some((chat, msg_id, reply_info.snippet.clone()));
+                        i.selected_message = None;
                     }
                 }
                 "edit" => {
@@ -1048,6 +1057,7 @@ impl Login {
         i.editing_message = None;
         i.deleting_message = None;
         i.replying_to = None;
+        i.forwarding = None;
         i.find_open = false;
         i.find = TextEdit::default();
         i.find_active = 0;
@@ -3756,6 +3766,46 @@ mod tests {
         frame(&mut rt);
         assert!(rt.find("pinned-banner").is_some());
         assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+    }
+
+    #[test]
+    fn forward_message_picker_dispatches_and_closes() {
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.chats.push(Chat {
+                    id: 2,
+                    title: "Target Chat".into(),
+                    can_send: true,
+                    ..Default::default()
+                });
+            }
+        });
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        frame(&mut rt);
+        let (x, y) = rt.find("bubble-1-11").expect("missing bubble-1-11");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("forward")).unwrap();
+        frame(&mut rt);
+        assert!(rt.find("forward-picker").is_some());
+        rt.click("forward-to-2");
+        frame(&mut rt);
+        assert!(rt.find("forward-picker").is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Forward {
+                from_chat: 1,
+                message_id: 11,
+                to_chat: 2
+            }))
+        ));
     }
 }
 
@@ -6876,6 +6926,68 @@ impl Style {
                     .live_region(LiveRegion::Polite),
             )
             .child(self.hline());
+        if let Some((from_chat, msg_id, ref snippet)) = i.forwarding {
+            let targets: Vec<(i64, String)> = i
+                .snapshot
+                .chats
+                .iter()
+                .filter(|c| c.can_send)
+                .take(8)
+                .map(|c| (c.id, plain_name(&c.title)))
+                .collect();
+            let mut picker = col()
+                .key("forward-picker")
+                .w_full()
+                .padding(16.0)
+                .gap(8.0)
+                .on_escape(|s: &mut Login, _| {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.forwarding = None;
+                    }
+                })
+                .child(self.copy("Forward message to…", 16.0, 650.0, self.ink))
+                .child(
+                    self.hint(plain_name(snippet))
+                        .key("forward-snippet")
+                        .shrink(),
+                );
+            for (to_id, to_title) in targets {
+                picker = picker.child(
+                    row()
+                        .key(format!("forward-to-{to_id}"))
+                        .role("button")
+                        .label(format!("Forward to {to_title}"))
+                        .w_full()
+                        .min_h(44.0)
+                        .px(12.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(Color::srgb(self.side))
+                        .border(1.0, Color::srgb(self.divider))
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                        .hover(Color::srgb(self.teal).alpha(0.08))
+                        .on_press(move |s: &mut Login| {
+                            if let Step::Ready(i) = &mut s.step {
+                                i.forwarding = None;
+                            }
+                            s.request(Request::Forward {
+                                from_chat,
+                                message_id: msg_id,
+                                to_chat: to_id,
+                            });
+                        })
+                        .child(self.copy(to_title, 14.0, 500.0, self.ink)),
+                );
+            }
+            picker = picker.child(row().child(self.button("Cancel", true, |s, _| {
+                if let Step::Ready(i) = &mut s.step {
+                    i.forwarding = None;
+                }
+            })));
+            return pane.child(picker);
+        }
         if let Some(url) = &i.confirm_url {
             return pane.child(self.url_confirm_view(url));
         }
