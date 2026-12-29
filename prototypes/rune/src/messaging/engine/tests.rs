@@ -675,3 +675,44 @@ fn global_search_queries_tdlib_and_populates_hits() {
     e.published = None;
     assert!(e.snapshot().unwrap().global_search_results.is_empty());
 }
+
+#[test]
+fn rich_media_parses_poll_voice_video_and_sticker() {
+    let poll = parse_rich_media(&json!({
+        "@type":"messagePoll",
+        "poll":{
+            "question":{"text":"Favorite OS?"},
+            "options":[
+                {"text":{"text":"macOS"},"voter_count":4,"vote_percentage":50},
+                {"text":{"text":"Linux"},"voter_count":4,"vote_percentage":50}
+            ],
+            "total_voter_count":8,
+            "is_closed":false
+        }
+    }));
+    assert!(matches!(
+        poll,
+        Some(RichMedia::Poll {
+            total_voters: 8,
+            ..
+        })
+    ));
+
+    assert_eq!(
+        parse_rich_media(&json!({"@type":"messageVoiceNote","voice_note":{"duration":75}})),
+        Some(RichMedia::Voice { duration_secs: 75 })
+    );
+    assert_eq!(
+        parse_rich_media(&json!({"@type":"messageVideoNote","video_note":{"duration":12}})),
+        Some(RichMedia::Video {
+            duration_secs: 12,
+            is_note: true
+        })
+    );
+    assert_eq!(
+        parse_rich_media(&json!({"@type":"messageSticker","sticker":{"emoji":"🌿"}})),
+        Some(RichMedia::Sticker {
+            emoji: "🌿".into()
+        })
+    );
+}

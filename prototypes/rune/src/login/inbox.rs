@@ -17,8 +17,8 @@ use std::{
 use telerush_rune::diagnostics::{self, Diagnostics, format_bytes_short};
 use telerush_rune::icons::{self, IconKind};
 use telerush_rune::messaging::{
-    Attachment, Chat, ChatKind, ForumTopic, Message, Preview, ReplyInfo, Request, Snapshot,
-    Transfer, is_safe_download_path, load_image_preview, read_text_preview,
+    Attachment, Chat, ChatKind, ForumTopic, Message, Preview, ReplyInfo, Request, RichMedia,
+    Snapshot, Transfer, is_safe_download_path, load_image_preview, read_text_preview,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -596,6 +596,7 @@ fn messages_version(messages: &[Message]) -> u64 {
         m.read.hash(&mut h);
         m.reply_to.hash(&mut h);
         m.reactions.hash(&mut h);
+        m.rich_media.hash(&mut h);
         match &m.attachment {
             None => 0u8.hash(&mut h),
             Some(a) => {
@@ -3304,6 +3305,7 @@ mod tests {
                         text: "Agent butuh public key dari hub. Konfigurasi di /etc/beszel-agent.conf (EnvironmentFile). Isi file tersebut perlu KEY atau KEY_FILE + HUB_URL (jika hub remote).".into(),
                         reply_to: None,
                         reactions: Vec::new(),
+                        rich_media: None,
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3323,6 +3325,7 @@ mod tests {
                             .into(),
                         reply_to: None,
                         reactions: Vec::new(),
+                        rich_media: None,
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3337,6 +3340,7 @@ mod tests {
                         text: "Hi".into(),
                         reply_to: None,
                         reactions: Vec::new(),
+                        rich_media: None,
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3899,6 +3903,26 @@ mod tests {
             rx.try_recv(),
             Ok(Command::Messaging(Request::Open(1)))
         ));
+    }
+
+    #[test]
+    fn rich_media_cards_render_in_bubbles() {
+        let (mut rt, _rx) = ready(false, (1000.0, 700.0));
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.messages[0].rich_media = Some(RichMedia::Poll {
+                    question: "Best toolkit?".into(),
+                    options: vec![("Rune".into(), 5, 100)],
+                    total_voters: 5,
+                    is_closed: false,
+                });
+            }
+        });
+        frame(&mut rt);
+        assert!(rt.find("rich-media").is_some());
+        assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
     }
 }
 
@@ -5799,6 +5823,79 @@ impl Style {
                 }
             }
             item = item.child(body_col);
+        }
+        if let Some(rm) = &m.rich_media {
+            let mut card = col()
+                .key("rich-media")
+                .shrink()
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(Color::srgb(self.paper))
+                .border(1.0, Color::srgb(self.divider));
+            match rm {
+                RichMedia::Poll {
+                    question,
+                    options,
+                    total_voters,
+                    is_closed,
+                } => {
+                    card = card.child(
+                        self.copy(plain_name(question), 14.0, 600.0, self.ink)
+                            .wrap_anywhere()
+                            .shrink(),
+                    );
+                    for (opt, count, pct) in options {
+                        card = card.child(
+                            self.copy(
+                                format!("• {} — {}% ({})", plain_name(opt), pct, count),
+                                13.0,
+                                400.0,
+                                self.muted,
+                            )
+                            .wrap_anywhere()
+                            .shrink(),
+                        );
+                    }
+                    let footer = if *is_closed {
+                        format!("Poll closed · {total_voters} votes")
+                    } else {
+                        format!("{total_voters} votes")
+                    };
+                    card = card.child(self.copy(footer, 12.0, 500.0, self.teal));
+                }
+                RichMedia::Voice { duration_secs } => {
+                    card = card.child(self.copy(
+                        format!(
+                            "Voice message · {}:{:02}",
+                            duration_secs / 60,
+                            duration_secs % 60
+                        ),
+                        13.0,
+                        500.0,
+                        self.ink,
+                    ));
+                }
+                RichMedia::Video {
+                    duration_secs,
+                    is_note,
+                } => {
+                    let kind = if *is_note { "Video note" } else { "Video" };
+                    card = card.child(self.copy(
+                        format!("{kind} · {}:{:02}", duration_secs / 60, duration_secs % 60),
+                        13.0,
+                        500.0,
+                        self.ink,
+                    ));
+                }
+                RichMedia::Sticker { emoji } => {
+                    card = card
+                        .child(self.copy(emoji.to_string(), 28.0, 400.0, self.ink))
+                        .child(self.copy("Sticker", 12.0, 400.0, self.muted));
+                }
+            }
+            item = item.child(card);
         }
         if let Some(file) = &m.attachment {
             if let Some((tw, th, pixels)) = thumb {

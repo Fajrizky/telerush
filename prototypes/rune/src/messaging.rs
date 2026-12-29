@@ -186,6 +186,26 @@ pub struct Reaction {
     pub chosen: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RichMedia {
+    Poll {
+        question: Arc<str>,
+        options: Vec<(Arc<str>, u32, u8)>,
+        total_voters: u32,
+        is_closed: bool,
+    },
+    Voice {
+        duration_secs: u32,
+    },
+    Video {
+        duration_secs: u32,
+        is_note: bool,
+    },
+    Sticker {
+        emoji: Arc<str>,
+    },
+}
+
 #[derive(Default, Clone)]
 pub struct Message {
     pub id: i64,
@@ -193,6 +213,7 @@ pub struct Message {
     pub text: Arc<str>,
     pub reply_to: Option<ReplyInfo>,
     pub reactions: Vec<Reaction>,
+    pub rich_media: Option<RichMedia>,
     pub date: i64,
     pub edited: bool,
     pub read: bool,

@@ -1,6 +1,6 @@
 use super::{
-    Chat, ChatKind, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo, Request, SearchHit,
-    Snapshot, media, notifications::Alerts,
+    Chat, ChatKind, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo, Request, RichMedia,
+    SearchHit, Snapshot, media, notifications::Alerts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -130,6 +130,55 @@ impl Conversation {
     }
 }
 
+fn parse_rich_media(content: &Value) -> Option<RichMedia> {
+    match kind(content) {
+        "messagePoll" => {
+            let poll = &content["poll"];
+            let question = string(&poll["question"]["text"]);
+            let question = if question.is_empty() {
+                string(&poll["question"])
+            } else {
+                question
+            };
+            let options = list(&poll["options"])
+                .iter()
+                .map(|o| {
+                    let txt = string(&o["text"]["text"]);
+                    let txt = if txt.is_empty() {
+                        string(&o["text"])
+                    } else {
+                        txt
+                    };
+                    let votes = number(&o["voter_count"]).max(0) as u32;
+                    let pct = number(&o["vote_percentage"]).clamp(0, 100) as u8;
+                    (txt.into(), votes, pct)
+                })
+                .collect();
+            Some(RichMedia::Poll {
+                question: question.into(),
+                options,
+                total_voters: number(&poll["total_voter_count"]).max(0) as u32,
+                is_closed: poll["is_closed"] == true,
+            })
+        }
+        "messageVoiceNote" => Some(RichMedia::Voice {
+            duration_secs: number(&content["voice_note"]["duration"]).max(0) as u32,
+        }),
+        "messageVideo" => Some(RichMedia::Video {
+            duration_secs: number(&content["video"]["duration"]).max(0) as u32,
+            is_note: false,
+        }),
+        "messageVideoNote" => Some(RichMedia::Video {
+            duration_secs: number(&content["video_note"]["duration"]).max(0) as u32,
+            is_note: true,
+        }),
+        "messageSticker" => Some(RichMedia::Sticker {
+            emoji: string(&content["sticker"]["emoji"]).into(),
+        }),
+        _ => None,
+    }
+}
+
 fn parse_reactions(interaction_info: &Value) -> Vec<Reaction> {
     list(&interaction_info["reactions"]["reactions"])
         .iter()
@@ -182,6 +231,7 @@ impl Entry {
                 failed: state == "messageSendingStateFailed",
                 text: text(&v["content"]).into(),
                 reactions: parse_reactions(&v["interaction_info"]),
+                rich_media: parse_rich_media(&v["content"]),
                 attachment: savable.then(|| media::attachment(v)).flatten(),
                 ..Default::default()
             },
@@ -194,6 +244,7 @@ impl Entry {
 
     fn edit(&mut self, content: &Value) {
         self.row.text = text(content).into();
+        self.row.rich_media = parse_rich_media(content);
         self.row.attachment = if self.savable {
             media::attachment(&json!({"@type":"message", "can_be_saved":true, "content":content}))
         } else {
