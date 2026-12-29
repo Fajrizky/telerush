@@ -606,3 +606,43 @@ fn forward_message_emits_forward_messages_request() {
     assert_eq!(req["chat_id"], 2);
     assert_eq!(req["message_ids"], json!([7]));
 }
+
+#[test]
+fn message_reactions_parse_update_and_toggle() {
+    let (mut e, hist) = opened();
+    page(&mut e, &hist, vec![message(1, 9)]);
+    e.update(&json!({
+        "@type":"updateMessageInteractionInfo",
+        "chat_id":1,"message_id":9,
+        "interaction_info":{"reactions":{"reactions":[
+            {"type":{"@type":"reactionTypeEmoji","emoji":"👍"},"total_count":2,"is_chosen":false}
+        ]}}
+    }));
+    e.published = None;
+    let s = e.snapshot().unwrap();
+    assert_eq!(s.messages[0].reactions.len(), 1);
+    assert_eq!(s.messages[0].reactions[0].count, 2);
+
+    e.request(Request::ToggleReaction {
+        chat: 1,
+        message_id: 9,
+        emoji: "👍".into(),
+        add: true,
+    });
+    let add_req = take(&mut e, "addMessageReaction");
+    assert_eq!(add_req["reaction_type"]["emoji"], "👍");
+    e.published = None;
+    let s2 = e.snapshot().unwrap();
+    assert_eq!(s2.messages[0].reactions[0].count, 3);
+    assert!(s2.messages[0].reactions[0].chosen);
+
+    e.request(Request::ToggleReaction {
+        chat: 1,
+        message_id: 9,
+        emoji: "👍".into(),
+        add: false,
+    });
+    let _ = take(&mut e, "removeMessageReaction");
+    e.published = None;
+    assert_eq!(e.snapshot().unwrap().messages[0].reactions[0].count, 2);
+}

@@ -594,6 +594,7 @@ fn messages_version(messages: &[Message]) -> u64 {
         m.edited.hash(&mut h);
         m.read.hash(&mut h);
         m.reply_to.hash(&mut h);
+        m.reactions.hash(&mut h);
         match &m.attachment {
             None => 0u8.hash(&mut h),
             Some(a) => {
@@ -985,13 +986,32 @@ impl Login {
                 .item(PopupItem::new("edit", "Edit"))
                 .item(PopupItem::new("delete", "Delete"));
         }
+        menu = menu
+            .separator()
+            .item(PopupItem::new("react:👍", "React 👍"))
+            .item(PopupItem::new("react:❤️", "React ❤️"))
+            .item(PopupItem::new("react:🔥", "React 🔥"))
+            .item(PopupItem::new("react:😂", "React 😂"));
         if menu.entries.is_empty() {
             return;
         }
+        let existing_reactions = m.reactions.clone();
         tx.popup_menu(menu, anchor, move |s: &mut Login, picked, tx| {
             let Some(action) = picked else {
                 return;
             };
+            if let Some(emoji) = action.strip_prefix("react:") {
+                let already_chosen = existing_reactions
+                    .iter()
+                    .any(|r| r.emoji.as_ref() == emoji && r.chosen);
+                s.request(Request::ToggleReaction {
+                    chat,
+                    message_id: msg_id,
+                    emoji: emoji.to_owned(),
+                    add: !already_chosen,
+                });
+                return;
+            }
             match action {
                 "reply" => {
                     if let Step::Ready(i) = &mut s.step {
@@ -3282,6 +3302,7 @@ mod tests {
                         outgoing: false,
                         text: "Agent butuh public key dari hub. Konfigurasi di /etc/beszel-agent.conf (EnvironmentFile). Isi file tersebut perlu KEY atau KEY_FILE + HUB_URL (jika hub remote).".into(),
                         reply_to: None,
+                        reactions: Vec::new(),
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3300,6 +3321,7 @@ mod tests {
                             .collect::<String>()
                             .into(),
                         reply_to: None,
+                        reactions: Vec::new(),
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3313,6 +3335,7 @@ mod tests {
                         outgoing: true,
                         text: "Hi".into(),
                         reply_to: None,
+                        reactions: Vec::new(),
                         pending: false,
                         failed: false,
                         attachment: None,
@@ -3805,6 +3828,45 @@ mod tests {
                 message_id: 11,
                 to_chat: 2
             }))
+        ));
+    }
+
+    #[test]
+    fn message_reactions_render_and_toggle_from_context_menu() {
+        let (mut rt, rx) = ready(false, (1000.0, 700.0));
+        rt.click("chat-1");
+        event(&mut rt, Some(1));
+        rt.update(|s, _| {
+            if let Step::Ready(i) = &mut s.step {
+                i.snapshot.messages[0]
+                    .reactions
+                    .push(telerush_rune::messaging::Reaction {
+                        emoji: "👍".into(),
+                        count: 2,
+                        chosen: false,
+                    });
+            }
+        });
+        frame(&mut rt);
+        assert!(rt.find("reactions-row").is_some());
+        let (x, y) = rt.find("bubble-1-11").expect("missing bubble-1-11");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        frame(&mut rt);
+        rt.resolve_popup(Some("react:👍")).unwrap();
+        frame(&mut rt);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::ToggleReaction {
+                chat: 1,
+                message_id: 11,
+                ref emoji,
+                add: true
+            })) if emoji == "👍"
         ));
     }
 }
@@ -5718,6 +5780,49 @@ impl Style {
                     .justify_end()
                     .child(self.copy(meta, 12.0, 400.0, self.muted).key("meta")),
             );
+        }
+        if !m.reactions.is_empty() {
+            let mut r_row = row().key("reactions-row").gap(4.0).flex_wrap();
+            for r in &m.reactions {
+                let emoji = r.emoji.to_string();
+                let next_add = !r.chosen;
+                r_row = r_row.child(
+                    row()
+                        .key(format!("react-{chat}-{id}-{}", r.emoji))
+                        .role("button")
+                        .label(format!("Reaction {} {}", r.emoji, r.count))
+                        .px(6.0)
+                        .min_h(24.0)
+                        .center()
+                        .radius(12.0)
+                        .fill(Color::srgb(if r.chosen {
+                            self.selected
+                        } else {
+                            self.paper
+                        }))
+                        .border(
+                            1.0,
+                            Color::srgb(if r.chosen { self.teal } else { self.divider }),
+                        )
+                        .focusable(true)
+                        .press_on_return()
+                        .on_press(move |s: &mut Login| {
+                            s.request(Request::ToggleReaction {
+                                chat,
+                                message_id: id,
+                                emoji: emoji.clone(),
+                                add: next_add,
+                            });
+                        })
+                        .child(self.copy(
+                            format!("{} {}", r.emoji, r.count),
+                            12.0,
+                            500.0,
+                            if r.chosen { self.teal } else { self.ink },
+                        )),
+                );
+            }
+            item = item.child(r_row);
         }
         if m.failed && !m.text.is_empty() && can_send {
             let retry_text = m.text.to_string();

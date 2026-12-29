@@ -55,6 +55,12 @@ pub enum Request {
         message_id: i64,
         to_chat: i64,
     },
+    ToggleReaction {
+        chat: i64,
+        message_id: i64,
+        emoji: String,
+        add: bool,
+    },
     Typing(i64),
     Read {
         chat: i64,
@@ -159,12 +165,20 @@ pub struct ReplyInfo {
     pub snippet: Arc<str>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Reaction {
+    pub emoji: Arc<str>,
+    pub count: u32,
+    pub chosen: bool,
+}
+
 #[derive(Default, Clone)]
 pub struct Message {
     pub id: i64,
     pub sender: Arc<str>,
     pub text: Arc<str>,
     pub reply_to: Option<ReplyInfo>,
+    pub reactions: Vec<Reaction>,
     pub date: i64,
     pub edited: bool,
     pub read: bool,

@@ -1,6 +1,6 @@
 use super::{
-    Chat, ChatKind, ForumTopic, Message, PinnedMessage, ReplyInfo, Request, Snapshot, media,
-    notifications::Alerts,
+    Chat, ChatKind, ForumTopic, Message, PinnedMessage, Reaction, ReplyInfo, Request, Snapshot,
+    media, notifications::Alerts,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -130,6 +130,27 @@ impl Conversation {
     }
 }
 
+fn parse_reactions(interaction_info: &Value) -> Vec<Reaction> {
+    list(&interaction_info["reactions"]["reactions"])
+        .iter()
+        .filter_map(|r| {
+            if kind(&r["type"]) != "reactionTypeEmoji" {
+                return None;
+            }
+            let emoji = string(&r["type"]["emoji"]);
+            let count = number(&r["total_count"]).max(0) as u32;
+            if emoji.is_empty() || count == 0 {
+                return None;
+            }
+            Some(Reaction {
+                emoji: emoji.into(),
+                count,
+                chosen: r["is_chosen"] == true,
+            })
+        })
+        .collect()
+}
+
 struct Entry {
     row: Message,
     user: i64,
@@ -160,6 +181,7 @@ impl Entry {
                 pending: state == "messageSendingStatePending",
                 failed: state == "messageSendingStateFailed",
                 text: text(&v["content"]).into(),
+                reactions: parse_reactions(&v["interaction_info"]),
                 attachment: savable.then(|| media::attachment(v)).flatten(),
                 ..Default::default()
             },
@@ -623,6 +645,73 @@ impl Engine {
                             "remove_caption":false
                         }),
                     );
+                }
+            }
+            Request::ToggleReaction {
+                chat,
+                message_id,
+                emoji,
+                add,
+            } => {
+                if self.active == Some(chat)
+                    && let Some(m) = self.messages.get_mut(&message_id)
+                {
+                    if add {
+                        if let Some(r) = m
+                            .row
+                            .reactions
+                            .iter_mut()
+                            .find(|r| r.emoji.as_ref() == emoji)
+                        {
+                            if !r.chosen {
+                                r.chosen = true;
+                                r.count = r.count.saturating_add(1);
+                            }
+                        } else {
+                            m.row.reactions.push(Reaction {
+                                emoji: emoji.clone().into(),
+                                count: 1,
+                                chosen: true,
+                            });
+                        }
+                        self.queue(
+                            "react",
+                            json!({
+                                "@type":"addMessageReaction",
+                                "chat_id":chat,
+                                "message_id":message_id,
+                                "reaction_type":{"@type":"reactionTypeEmoji","emoji":emoji},
+                                "is_big":false,
+                                "update_recent_reactions":false
+                            }),
+                        );
+                    } else {
+                        if let Some(pos) = m
+                            .row
+                            .reactions
+                            .iter()
+                            .position(|r| r.emoji.as_ref() == emoji)
+                        {
+                            let r = &mut m.row.reactions[pos];
+                            if r.chosen {
+                                r.chosen = false;
+                                r.count = r.count.saturating_sub(1);
+                            }
+                            if r.count == 0 {
+                                m.row.reactions.remove(pos);
+                            }
+                        }
+                        self.queue(
+                            "react",
+                            json!({
+                                "@type":"removeMessageReaction",
+                                "chat_id":chat,
+                                "message_id":message_id,
+                                "reaction_type":{"@type":"reactionTypeEmoji","emoji":emoji}
+                            }),
+                        );
+                    }
+                    self.dirty = true;
                 }
             }
             Request::Attach { chat, path, photo } => {
@@ -1210,6 +1299,14 @@ impl Engine {
                     && let Some(m) = self.messages.get_mut(&number(&v["message_id"]))
                 {
                     m.row.edited = number(&v["edit_date"]) > 0;
+                    self.dirty = true;
+                }
+            }
+            "updateMessageInteractionInfo" => {
+                if self.active == Some(number(&v["chat_id"]))
+                    && let Some(m) = self.messages.get_mut(&number(&v["message_id"]))
+                {
+                    m.row.reactions = parse_reactions(&v["interaction_info"]);
                     self.dirty = true;
                 }
             }
