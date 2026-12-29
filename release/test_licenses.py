@@ -164,15 +164,33 @@ class LicenseTests(unittest.TestCase):
         td = self.root / "native/tdlib/.cache/td-1.8.72"
         td.mkdir(parents=True)
         (td / "LICENSE_1_0.txt").write_text("synthetic TDLib license\n")
-        copyright_file = self.root / "debian/copyright"
-        copyright_file.parent.mkdir()
+        doc_root = self.root / "usr/share/doc"
+        copyright_file = doc_root / "openssl/copyright"
+        copyright_file.parent.mkdir(parents=True)
         copyright_file.write_text("synthetic OpenSSL copyright\n")
+        package_copyright = doc_root / "libssl-dev/copyright"
+        package_copyright.parent.mkdir(parents=True)
+        package_copyright.symlink_to(copyright_file)
         evidence = licenses.native_evidence(
-            self.root, "linux", debian_copyright=copyright_file,
-            package_query="3.0.13-1")
+            self.root, "linux", debian_copyright=package_copyright,
+            package_query="3.0.13-1", debian_doc_root=doc_root)
         self.assertEqual(evidence[0][1][0][1], b"synthetic TDLib license\n")
         self.assertEqual(evidence[1][0]["source_id"], "debian:libssl-dev/3.0.13-1")
+        self.assertEqual(evidence[1][1][0][0], "openssl/copyright")
         self.assertEqual(evidence[1][1][0][1], b"synthetic OpenSSL copyright\n")
+
+    def test_linux_native_evidence_rejects_symlink_escape(self):
+        doc_root = self.root / "usr/share/doc"
+        package_copyright = doc_root / "libssl-dev/copyright"
+        package_copyright.parent.mkdir(parents=True)
+        outside = self.root / "outside/copyright"
+        outside.parent.mkdir()
+        outside.write_text("synthetic OpenSSL copyright\n")
+        package_copyright.symlink_to(outside)
+        with self.assertRaisesRegex(licenses.LicenseError, "escapes"):
+            licenses.native_evidence(
+                self.root, "linux", debian_copyright=package_copyright,
+                package_query="3.0.13-1", debian_doc_root=doc_root)
 
     def test_linux_generate_passes_target_to_cargo_and_manifest(self):
         (self.root / "LICENSE").write_text("project license\n")
@@ -195,7 +213,8 @@ class LicenseTests(unittest.TestCase):
             manifest = licenses.generate(
                 output, root=self.root, target="x86_64-unknown-linux-gnu",
                 platform="linux", debian_copyright=copyright_file,
-                package_query="3.0.13-1")
+                package_query="3.0.13-1",
+                debian_doc_root=copyright_file.parent.parent)
         self.assertEqual(manifest["target"], "x86_64-unknown-linux-gnu")
         self.assertIn("--filter-platform", calls[0][1])
         self.assertIn("x86_64-unknown-linux-gnu", calls[0][1])
@@ -211,12 +230,12 @@ class LicenseTests(unittest.TestCase):
         copyright_file.write_text("synthetic OpenSSL copyright\n")
         with patch.object(licenses.subprocess, "run") as run:
             run.return_value.returncode = 0
-            run.return_value.stdout = "openssl:x64-windows 3.5.2#1\nzlib:x64-windows 1.3\n"
+            run.return_value.stdout = "openssl:x64-windows@3.5.10\nzlib:x64-windows@1.4\n"
             evidence = licenses.native_evidence(self.root, "windows",
                                                 vcpkg_root=vcpkg)
-        self.assertEqual(evidence[1][0]["version"], "3.5.2#1")
+        self.assertEqual(evidence[1][0]["version"], "3.5.10")
         self.assertEqual(evidence[1][0]["source_id"],
-                         "vcpkg:openssl:x64-windows/3.5.2#1")
+                         "vcpkg:openssl:x64-windows/3.5.10")
         self.assertEqual(evidence[1][1][0][1], b"synthetic OpenSSL copyright\n")
 
     def test_windows_native_evidence_fails_closed_without_exact_package(self):

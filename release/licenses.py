@@ -210,7 +210,8 @@ def package_evidence(package, root, cargo_home):
 
 def native_evidence(root, platform="macos", openssl=Path("/opt/homebrew/opt/openssl@3"),
                     debian_copyright=Path("/usr/share/doc/libssl-dev/copyright"),
-                    package_query=None, vcpkg_root=None):
+                    package_query=None, vcpkg_root=None,
+                    debian_doc_root=Path("/usr/share/doc")):
     td = root / "native/tdlib/.cache/td-1.8.72"
     if platform == "windows":
         if vcpkg_root is None:
@@ -228,7 +229,8 @@ def native_evidence(root, platform="macos", openssl=Path("/opt/homebrew/opt/open
             if result.returncode:
                 raise LicenseError("cannot inspect installed vcpkg packages")
             matches = re.findall(
-                r"(?m)^openssl:x64-windows ([0-9][0-9A-Za-z.+_~-]*(?:#[0-9]+)?)(?:\s|$)",
+                r"(?m)^openssl:x64-windows(?:@|\s+)"
+                r"([0-9][0-9A-Za-z.+_~-]*(?:#[0-9]+)?)(?:\s|$)",
                 result.stdout)
             if len(matches) != 1:
                 raise LicenseError("cannot determine installed OpenSSL version")
@@ -265,16 +267,23 @@ def native_evidence(root, platform="macos", openssl=Path("/opt/homebrew/opt/open
         if not re.fullmatch(r"[0-9][0-9A-Za-z.+:~-]*", version):
             raise LicenseError("unexpected installed libssl-dev version")
         debian_copyright = Path(debian_copyright)
-        if debian_copyright.is_symlink():
-            raise LicenseError("OpenSSL copyright file is a symlink")
+        debian_doc_root = Path(debian_doc_root)
+        if debian_doc_root.is_symlink():
+            raise LicenseError("Debian documentation root is a symlink")
+        try:
+            resolved_copyright = debian_copyright.resolve(strict=True)
+            resolved_doc_root = debian_doc_root.resolve(strict=True)
+        except OSError:
+            raise LicenseError("OpenSSL copyright file is missing or unreadable") from None
+        relative_copyright = safe_relative(resolved_copyright, resolved_doc_root)
         return [
             ({"name": "TDLib", "version": "1.8.72", "spdx": "BSL-1.0",
               "source_id": "project:native/tdlib/.cache/td-1.8.72"},
              [("LICENSE_1_0.txt", text_bytes(td / "LICENSE_1_0.txt", td))]),
             ({"name": "OpenSSL", "version": version, "spdx": "Apache-2.0",
               "source_id": "debian:libssl-dev/" + version},
-             [("copyright", text_bytes(debian_copyright,
-                                       debian_copyright.parent))]),
+              [(relative_copyright, text_bytes(resolved_copyright,
+                                               resolved_doc_root))]),
         ]
     if platform != "macos":
         raise LicenseError("unsupported native evidence platform")
@@ -340,7 +349,8 @@ def write_bundle(output, evidence, target=TARGET):
 def generate(output, root=ROOT, target=TARGET, platform="macos",
              openssl=Path("/opt/homebrew/opt/openssl@3"),
              debian_copyright=Path("/usr/share/doc/libssl-dev/copyright"),
-             package_query=None, vcpkg_root=None):
+             package_query=None, vcpkg_root=None,
+             debian_doc_root=Path("/usr/share/doc")):
     root = Path(root).resolve()
     if os.path.lexists(output):
         raise LicenseError("output already exists; choose a new directory")
@@ -365,7 +375,7 @@ def generate(output, root=ROOT, target=TARGET, platform="macos",
         [("LICENSE", text_bytes(root / "LICENSE", root))],
     ))
     evidence.extend(native_evidence(root, platform, openssl, debian_copyright,
-                                    package_query, vcpkg_root))
+                                    package_query, vcpkg_root, debian_doc_root))
     return write_bundle(output, evidence, target)
 
 
