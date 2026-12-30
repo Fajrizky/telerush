@@ -395,7 +395,7 @@ jobs:
           xattr -cr /Applications/TeleRush.app
           \`\`\`
           EOF
-          gh release create "$TAG" \
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
             "artifacts/TeleRush-${TAG}-arm64.dmg" \
             "artifacts/TeleRush-${TAG}-arm64.zip" \
             "artifacts/TeleRush-${TAG}-linux-x86_64.tar.gz" \
