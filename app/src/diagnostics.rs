@@ -27,11 +27,27 @@ pub struct ProbeResult {
 }
 
 pub fn should_probe_footprint(tick: u64) -> bool {
-    tick % 4 == 0
+    tick.is_multiple_of(4)
 }
 
 pub fn should_probe_disk(tick: u64) -> bool {
-    tick % 15 == 0
+    tick.is_multiple_of(15)
+}
+
+pub struct DiagnosticsSummary {
+    pub cpu_values: Vec<f32>,
+    pub mem_values: Vec<f32>,
+    pub has_footprint: bool,
+    pub cpu_text: String,
+    pub rss_text: String,
+    pub peak_rss_text: String,
+    pub footprint_text: String,
+    pub peak_footprint_text: String,
+    pub total_ram_text: String,
+    pub mem_card_title: &'static str,
+    pub mem_card_value: String,
+    pub mem_card_subtitle: String,
+    pub mem_max_hint: f32,
 }
 
 pub struct Diagnostics {
@@ -153,6 +169,89 @@ impl Diagnostics {
 
     pub fn uptime_text(&self) -> String {
         format_uptime(self.started_at.elapsed().as_secs())
+    }
+
+    pub fn summary(&self, unsampled_label: &str) -> DiagnosticsSummary {
+        let latest = self.latest();
+        let sys = self.sys();
+        let cpu_values: Vec<f32> = self.samples.iter().map(|s| s.cpu_pct).collect();
+        let has_footprint = latest.and_then(|s| s.footprint_bytes).is_some();
+        let mem_values: Vec<f32> = self
+            .samples
+            .iter()
+            .filter_map(|s| {
+                if has_footprint {
+                    s.footprint_bytes.map(|b| b as f32 / (1024.0 * 1024.0))
+                } else {
+                    Some(s.rss_kib as f32 / 1024.0)
+                }
+            })
+            .collect();
+        let cpu_text = latest
+            .map(|s| format!("{:.1}%", s.cpu_pct))
+            .unwrap_or_else(|| unsampled_label.to_owned());
+        let rss_text = latest
+            .map(|s| format_bytes_short(s.rss_kib.saturating_mul(1024)))
+            .unwrap_or_else(|| unsampled_label.to_owned());
+        let peak_rss_text = if self.peak_rss_kib > 0 {
+            format_bytes_short(self.peak_rss_kib.saturating_mul(1024))
+        } else {
+            unsampled_label.to_owned()
+        };
+        let footprint_text = latest
+            .and_then(|s| s.footprint_bytes)
+            .map(format_bytes_short)
+            .unwrap_or_else(|| "Unavailable".to_owned());
+        let peak_footprint_text = self
+            .peak_footprint_bytes
+            .map(format_bytes_short)
+            .unwrap_or_else(|| "Unavailable".to_owned());
+        let total_ram_text = sys
+            .total_ram_bytes
+            .map(format_bytes_short)
+            .unwrap_or_else(|| unsampled_label.to_owned());
+        let mem_card_title = if has_footprint {
+            "Memory (footprint)"
+        } else {
+            "Memory (RSS)"
+        };
+        let mem_primary = if has_footprint {
+            &footprint_text
+        } else {
+            &rss_text
+        };
+        let mem_card_value = format!("{mem_primary} / {total_ram_text}");
+        let mem_card_subtitle = if has_footprint {
+            format!("Peak {peak_footprint_text} · RSS {rss_text}")
+        } else {
+            format!("Footprint unavailable · Peak RSS {peak_rss_text}")
+        };
+        let mem_max_hint = sys
+            .total_ram_bytes
+            .map(|b| (b / (1024 * 1024)).max(1) as f32)
+            .unwrap_or_else(|| {
+                let peak = if has_footprint {
+                    self.peak_footprint_bytes.unwrap_or(0) as f32 / (1024.0 * 1024.0)
+                } else {
+                    self.peak_rss_kib as f32 / 1024.0
+                };
+                peak.max(64.0)
+            });
+        DiagnosticsSummary {
+            cpu_values,
+            mem_values,
+            has_footprint,
+            cpu_text,
+            rss_text,
+            peak_rss_text,
+            footprint_text,
+            peak_footprint_text,
+            total_ram_text,
+            mem_card_title,
+            mem_card_value,
+            mem_card_subtitle,
+            mem_max_hint,
+        }
     }
 }
 

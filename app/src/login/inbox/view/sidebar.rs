@@ -957,7 +957,14 @@ impl Style {
         if narrow { sidebar.w_full() } else { sidebar }
     }
 
-    pub(super) fn topic_row(self, chat_id: i64, topic: &ForumTopic) -> El {
+    pub(super) fn topic_row(
+        self,
+        chat_id: i64,
+        topic: &ForumTopic,
+        pos: usize,
+        topic_ids: Rc<Vec<i64>>,
+        draft: Option<&str>,
+    ) -> El {
         let tid = topic.thread_id;
         let mut badge_parts = Vec::new();
         if topic.is_general {
@@ -986,20 +993,19 @@ impl Style {
                 self.muted,
             ));
         }
+        let (preview_text, preview_color) = if let Some(d) = draft {
+            let snippet: String = d.chars().take(48).collect();
+            (format!("Draft: {snippet}"), self.teal)
+        } else if topic.preview.is_empty() {
+            ("No messages yet.".to_owned(), self.muted)
+        } else {
+            (plain_name(&topic.preview), self.muted)
+        };
         let mut line2 = row().w_full().gap(6.0).center_y().child(
-            self.copy(
-                if topic.preview.is_empty() {
-                    "No messages yet.".to_owned()
-                } else {
-                    plain_name(&topic.preview)
-                },
-                13.0,
-                400.0,
-                self.muted,
-            )
-            .grow(1.0)
-            .shrink()
-            .truncate(),
+            self.copy(preview_text, 13.0, 400.0, preview_color)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
         );
         if topic.unread > 0 {
             line2 = line2.child(
@@ -1030,7 +1036,26 @@ impl Style {
             .press_on_return()
             .focus_ring(2.0, 2.0, Color::srgb(self.teal))
             .hover(Color::srgb(self.teal).alpha(0.08))
+            .on_key(move |_: &mut Login, key, tx| {
+                let next = match key.key {
+                    Key::Down => pos + 1,
+                    Key::Up if pos == 0 => {
+                        tx.focus("topic-search", true);
+                        return true;
+                    }
+                    Key::Up => pos - 1,
+                    _ => return false,
+                };
+                if let Some(&next_tid) = topic_ids.get(next) {
+                    tx.scroll_into_view(topic_key(chat_id, next_tid));
+                    tx.focus_when_shown(topic_key(chat_id, next_tid), true);
+                }
+                true
+            })
             .on_press(move |s: &mut Login, tx: &mut Tx| s.open_topic(chat_id, tid, tx))
+            .on_secondary_press(move |s: &mut Login, p, tx: &mut Tx| {
+                s.open_topic_context_menu(chat_id, tid, p, tx);
+            })
             .child(line1)
             .child(line2)
     }

@@ -60,11 +60,14 @@ impl Style {
                         }
                     })
                     .child(
-                        self.copy("Delete this message?", 13.0, 600.0, self.ink)
+                        self.copy("Delete this message for everyone?", 13.0, 600.0, self.ink)
                             .grow(1.0),
                     )
-                    .child(
-                        self.button_with_key("Confirm delete", "Confirm", true, move |s, _| {
+                    .child(self.button_with_key(
+                        "Delete message",
+                        "Delete message",
+                        true,
+                        move |s, _| {
                             if let Step::Ready(i) = &mut s.step {
                                 i.deleting_message = None;
                                 i.selected_message = None;
@@ -73,8 +76,8 @@ impl Style {
                                 chat: del_chat,
                                 message: del_id,
                             });
-                        }),
-                    )
+                        },
+                    ))
                     .child(
                         self.button_with_key("Cancel delete", "Cancel", true, |s, _| {
                             if let Step::Ready(i) = &mut s.step {

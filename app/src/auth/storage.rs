@@ -3,17 +3,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(target_os = "macos")]
 use security_framework::passwords::{get_generic_password, set_generic_password};
 use serde_json::{Value, json};
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-// Reject symlinks in path components at open time where the OS supports it.
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW_ANY: i32 = 0x20000000;
-#[cfg(all(unix, not(target_os = "macos")))]
-const O_NOFOLLOW_ANY: i32 = 0x20000;
+use crate::fs_open::{OpenMode, open_file};
 const DATABASE_KEY_FILE: &str = "database.key";
 #[cfg(target_os = "macos")]
 const SERVICE: &str = "io.github.fajrizky.telerush";
@@ -94,11 +90,7 @@ pub(super) fn write(_account: &str, _bytes: &[u8]) -> Result<()> {
 }
 
 fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW_ANY);
-    let mut file = match opts.open(path) {
+    let mut file = match open_file(path, OpenMode::Read) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(KEY),
@@ -120,11 +112,7 @@ fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 fn write_local_key(path: &Path, key: &[u8; 32]) -> Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(O_NOFOLLOW_ANY);
-    let mut file = opts.open(path).map_err(|_| KEY)?;
+    let mut file = open_file(path, OpenMode::CreateNew { mode: 0o600 }).map_err(|_| KEY)?;
     file.write_all(key).map_err(|_| KEY)?;
     file.sync_all().map_err(|_| KEY)
 }
@@ -180,7 +168,13 @@ pub(super) fn credentials(
     read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
     write: impl Fn(&str, &[u8]) -> Result<()>,
 ) -> Setup<Option<(i32, String)>> {
-    let embedded = option_env!("TELERUSH_API_ID").zip(option_env!("TELERUSH_API_HASH"));
+    let embedded = match (
+        option_env!("TELERUSH_API_ID"),
+        option_env!("TELERUSH_API_HASH"),
+    ) {
+        (Some(id), Some(hash)) => Some((id, hash)),
+        _ => None,
+    };
     credentials_with(cancelled, submitted, read, write, embedded)
 }
 
@@ -297,6 +291,20 @@ fn database_key(
     }
 }
 
+fn tdlib_parameters_json(db: &str, files: &str, key: [u8; 32], id: i32, hash: String) -> Value {
+    json!({
+        "@type":"setTdlibParameters", "@extra":"params",
+        "database_directory":db,
+        "files_directory":files,
+        "database_encryption_key":STANDARD.encode(key),
+        "use_test_dc":false, "use_file_database":true, "use_chat_info_database":true,
+        "use_message_database":true, "use_secret_chats":false,
+        "api_id":id, "api_hash":hash, "system_language_code":"en",
+        "device_model":"TeleRush", "system_version":std::env::consts::OS,
+        "application_version":env!("CARGO_PKG_VERSION")
+    })
+}
+
 /// Hold an exclusive folder lock through TDLib destruction, including first-run key creation.
 pub(super) fn parameters(
     cancelled: &impl Fn() -> bool,
@@ -323,17 +331,13 @@ pub(super) fn parameters(
         checked(cancelled, || write_local_key(&key_path, &key))?;
         Ok(key)
     })?;
-    let params = json!({
-        "@type":"setTdlibParameters", "@extra":"params",
-        "database_directory":db.to_str().ok_or(STORAGE)?,
-        "files_directory":files.to_str().ok_or(STORAGE)?,
-        "database_encryption_key":STANDARD.encode(key),
-        "use_test_dc":false, "use_file_database":false, "use_chat_info_database":false,
-        "use_message_database":false, "use_secret_chats":false,
-        "api_id":id, "api_hash":hash, "system_language_code":"en",
-        "device_model":"TeleRush", "system_version":std::env::consts::OS,
-        "application_version":env!("CARGO_PKG_VERSION")
-    });
+    let params = tdlib_parameters_json(
+        db.to_str().ok_or(STORAGE)?,
+        files.to_str().ok_or(STORAGE)?,
+        key,
+        id,
+        hash,
+    );
     Ok((params, lock))
 }
 
@@ -391,27 +395,27 @@ mod tests {
 
     #[test]
     fn embedded_credentials_are_only_the_absent_storage_fallback() {
+        type StoredItems = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
         let default = ("7", "c".repeat(32));
-        let pair = |storage: (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>),
-                    embedded: Option<(&str, &str)>| {
+        let pair = |storage: StoredItems, embedded: Option<(&str, &str)>| {
             select_credentials(storage.0, storage.1, storage.2, embedded)
         };
         assert_eq!(
-            pair((None, None, None), Some((&default.0, &default.1))),
+            pair((None, None, None), Some((default.0, &default.1))),
             Some((7, default.1.clone()))
         );
         let valid_combined = format!("8:{}", "d".repeat(32)).into_bytes();
         assert_eq!(
             pair(
                 (Some(valid_combined), None, None),
-                Some((&default.0, &default.1))
+                Some((default.0, &default.1))
             ),
             Some((7, default.1.clone()))
         );
         assert_eq!(
             pair(
                 (None, Some(b"9".to_vec()), Some(vec![b'e'; 32])),
-                Some((&default.0, &default.1))
+                Some((default.0, &default.1))
             ),
             Some((7, default.1.clone()))
         );
@@ -420,14 +424,14 @@ mod tests {
         assert_eq!(
             pair(
                 (None, Some(b"9".to_vec()), None),
-                Some((&default.0, &default.1))
+                Some((default.0, &default.1))
             ),
             Some((7, default.1.clone()))
         );
         assert_eq!(
             pair(
                 (Some(b"bad".to_vec()), None, None),
-                Some((&default.0, &default.1))
+                Some((default.0, &default.1))
             ),
             Some((7, default.1.clone()))
         );
@@ -461,6 +465,21 @@ mod tests {
         let missing = credentials_with(&|| false, None, |_| Ok(None), |_, _| unreachable!(), None);
         assert!(
             matches!(missing, Err(SetupError::Failed(message)) if message.contains("not configured"))
+        );
+    }
+
+    #[test]
+    fn tdlib_parameters_enable_encrypted_local_databases_without_secret_or_test_dc() {
+        let params = tdlib_parameters_json("/tmp/db", "/tmp/files", [9u8; 32], 42, "a".repeat(32));
+        assert_eq!(params["@type"], "setTdlibParameters");
+        assert_eq!(params["use_file_database"], true);
+        assert_eq!(params["use_chat_info_database"], true);
+        assert_eq!(params["use_message_database"], true);
+        assert_eq!(params["use_test_dc"], false);
+        assert_eq!(params["use_secret_chats"], false);
+        assert_eq!(
+            params["database_encryption_key"],
+            STANDARD.encode([9u8; 32])
         );
     }
 
@@ -523,7 +542,7 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("telerush-cleanup-{}-{nonce}", std::process::id()));
         let home = base.join("home");
-        let root = home.join("Library/Application Support/TeleRush");
+        let root = session_root(&home);
         let target = base.join("outside");
         std::fs::create_dir(&base).unwrap();
         std::fs::create_dir_all(root.join("db")).unwrap();
@@ -553,7 +572,7 @@ mod tests {
             std::process::id()
         ));
         let home = base.join("home");
-        let root = home.join("Library/Application Support/TeleRush");
+        let root = session_root(&home);
         std::fs::create_dir_all(&home).unwrap();
         assert!(!root.exists());
         assert!(remove_session_data(&root, &home).is_ok());

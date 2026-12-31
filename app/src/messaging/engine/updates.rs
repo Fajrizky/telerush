@@ -1,6 +1,7 @@
 use super::conversation::{Conversation, Entry, History, SupergroupMeta};
 use super::td_parse::{
-    kind, list, number, parse_reactions, parse_user_status, preview, string, text,
+    kind, list, message_forum_topic_id, number, parse_reactions, parse_user_status, preview,
+    string, text,
 };
 use super::{CHAT_LIMIT, Engine, USER_LIMIT, WINDOW};
 use crate::messaging::{
@@ -155,14 +156,30 @@ impl Engine {
                 c.row.typing = kind(&v["action"]) == "chatActionTyping";
                 c.typing_since = c.row.typing.then(Instant::now);
             }
-            "updateChatViewAsTopics" if c.row.kind != ChatKind::Channel => {
-                let is_forum = v["view_as_topics"] == true;
+            "updateChatViewAsTopics" if c.supergroup_id != 0 && c.row.kind != ChatKind::Channel => {
+                let was_forum = c.row.is_forum;
+                let sg_is_forum = self
+                    .supergroups
+                    .get(&c.supergroup_id)
+                    .is_some_and(|m| m.is_forum);
+                let is_forum = v["view_as_topics"] == true || sg_is_forum;
                 c.row.is_forum = is_forum;
                 c.row.kind = if is_forum {
                     ChatKind::Forum
                 } else {
                     ChatKind::Group
                 };
+                if !was_forum
+                    && is_forum
+                    && self.active == Some(id)
+                    && self.active_topic.is_none()
+                    && !self.viewing_all_messages
+                    && self.topics_loading.is_none()
+                {
+                    self.dirty = true;
+                    self.load_topics(id, false);
+                    return;
+                }
             }
             _ => return,
         }
@@ -238,11 +255,27 @@ impl Engine {
             c.last(v);
             self.dirty = true;
         }
+        let msg_topic_id = message_forum_topic_id(v);
+        if self.active == Some(chat)
+            && msg_topic_id != 0
+            && let Some(topic) = self.topics.get_mut(&msg_topic_id)
+        {
+            let msg_date = number(&v["date"]);
+            if id >= topic.last_message_id || msg_date >= topic.last_date {
+                topic.last_message_id = id;
+                topic.last_date = msg_date;
+                topic.preview = preview(&v["content"]);
+                if old == 0 && self.active_topic != Some(msg_topic_id) && v["is_outgoing"] != true {
+                    topic.unread = topic.unread.saturating_add(1);
+                }
+                self.dirty = true;
+            }
+        }
         if self.active != Some(chat) || (self.detached && !self.messages.contains_key(&id)) {
             return;
         }
         if let Some(tid) = self.active_topic
-            && number(&v["message_thread_id"]) != tid
+            && msg_topic_id != tid
         {
             return;
         }
@@ -277,7 +310,7 @@ impl Engine {
                 || !raw["scheduling_state"].is_null()
                 || self
                     .active_topic
-                    .is_some_and(|tid| number(&raw["message_thread_id"]) != tid)
+                    .is_some_and(|tid| message_forum_topic_id(raw) != tid)
             {
                 continue;
             }
@@ -488,13 +521,43 @@ impl Engine {
                 }
                 let next_date = number(&v["next_offset_date"]);
                 let next_msg = number(&v["next_offset_message_id"]);
-                let next_tid = number(&v["next_offset_message_thread_id"]);
+                let next_tid = match number(&v["next_offset_forum_topic_id"]) {
+                    0 => number(&v["next_offset_message_thread_id"]),
+                    id => id,
+                };
                 self.topics_offset = (next_date, next_msg, next_tid);
                 self.more_topics =
                     !items.is_empty() && (next_date != 0 || next_msg != 0 || next_tid != 0);
             } else if kind(v) == "error" {
                 self.more_topics = false;
                 self.warn("Could not load topics. Try again.");
+            }
+            self.dirty = true;
+        } else if self.create_topic_req.as_deref() == Some(tag) {
+            self.create_topic_req = None;
+            if kind(v) == "forumTopicInfo" {
+                let chat_id = number(&v["chat_id"]);
+                let tid = match number(&v["forum_topic_id"]) {
+                    0 => number(&v["message_thread_id"]),
+                    id => id,
+                };
+                if tid != 0 && (chat_id == 0 || self.active == Some(chat_id)) {
+                    let topic = ForumTopic {
+                        thread_id: tid,
+                        name: string(&v["name"]).into(),
+                        closed: v["is_closed"] == true,
+                        is_general: v["is_general"] == true,
+                        ..Default::default()
+                    };
+                    self.topics.insert(tid, topic);
+                    if let Some(active) = self.active {
+                        self.active_topic = Some(tid);
+                        self.viewing_all_messages = false;
+                        self.load(active, 0);
+                    }
+                }
+            } else if kind(v) == "error" {
+                self.warn("Could not create topic. Check community permissions.");
             }
             self.dirty = true;
         } else if self.history.as_ref().is_some_and(|h| h.tag == tag) {
@@ -520,12 +583,13 @@ impl Engine {
     pub fn update(&mut self, v: &Value) {
         let tag = string(&v["@extra"]);
         if tag.starts_with("msg:media:") || kind(v) == "updateFile" {
-            if let Some((file, status, note, saved_path)) = self.transfers.update(v) {
+            if let Some((file, status, progress, note, saved_path)) = self.transfers.update(v) {
                 for m in self.messages.values_mut() {
                     if let Some(a) = &mut m.row.attachment
                         && a.file_id == file
                     {
                         a.status = status;
+                        a.progress = progress;
                         if saved_path.is_some() {
                             a.saved_path = saved_path.clone();
                         }
@@ -605,9 +669,16 @@ impl Engine {
                 }
             }
             "updateForumTopicInfo" => {
-                if self.active == Some(number(&v["chat_id"])) {
-                    let info = &v["info"];
-                    let tid = number(&info["message_thread_id"]);
+                let info = &v["info"];
+                let chat_id = match number(&info["chat_id"]) {
+                    0 => number(&v["chat_id"]),
+                    id => id,
+                };
+                if self.active == Some(chat_id) {
+                    let tid = match number(&info["forum_topic_id"]) {
+                        0 => number(&info["message_thread_id"]),
+                        id => id,
+                    };
                     if tid != 0 {
                         let entry = self.topics.entry(tid).or_insert_with(|| ForumTopic {
                             thread_id: tid,
@@ -622,7 +693,10 @@ impl Engine {
             }
             "updateForumTopic" => {
                 if self.active == Some(number(&v["chat_id"])) {
-                    let tid = number(&v["message_thread_id"]);
+                    let tid = match number(&v["forum_topic_id"]) {
+                        0 => number(&v["message_thread_id"]),
+                        id => id,
+                    };
                     if tid != 0 {
                         let entry = self.topics.entry(tid).or_insert_with(|| ForumTopic {
                             thread_id: tid,
@@ -633,11 +707,14 @@ impl Engine {
                         }
                         if !v["unread_count"].is_null() {
                             entry.unread = number(&v["unread_count"]).max(0) as u32;
-                        }
-                        if !v["last_read_inbox_message_id"].is_null()
-                            && number(&v["unread_count"]) == 0
-                        {
-                            entry.unread = 0;
+                        } else if !v["last_read_inbox_message_id"].is_null() {
+                            let last_read = number(&v["last_read_inbox_message_id"]);
+                            if last_read > 0
+                                && (entry.last_message_id == 0
+                                    || last_read >= entry.last_message_id)
+                            {
+                                entry.unread = 0;
+                            }
                         }
                         self.dirty = true;
                     }

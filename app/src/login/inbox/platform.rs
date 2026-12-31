@@ -1,4 +1,5 @@
-use crate::ui::format::{MIB, now_unix};
+use crate::ui::format::MIB;
+pub(super) use crate::ui::platform::open_external_url;
 use std::path::PathBuf;
 use telerush_rune::messaging::is_safe_download_path;
 
@@ -6,6 +7,15 @@ pub(super) struct FileChoice {
     pub(super) path: PathBuf,
     pub(super) bytes: u64,
     pub(super) photo: bool,
+    pub(super) is_temp: bool,
+}
+
+impl FileChoice {
+    pub(super) fn cleanup_temp(&self) {
+        if self.is_temp {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 pub(super) fn open_in_player(path: &std::path::Path) -> bool {
@@ -28,8 +38,7 @@ pub(super) fn open_in_player(path: &std::path::Path) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
+        std::process::Command::new("explorer")
             .arg(path)
             .spawn()
             .is_ok()
@@ -44,10 +53,22 @@ pub(super) fn open_in_player(path: &std::path::Path) -> bool {
 pub(super) fn read_clipboard_image() -> Result<FileChoice, &'static str> {
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW_ANY: i32 = 0x20000000;
+        let nonce = getrandom::u64().map_err(|_| "Couldn’t prepare temp file.")?;
         let tmp = std::env::temp_dir()
             .canonicalize()
             .map_err(|_| "Couldn’t access temp folder.")?
-            .join(format!("telerush-paste-{}.png", now_unix()));
+            .join(format!("telerush-paste-{nonce:016x}.png"));
+        // Pre-create with 0600 and O_NOFOLLOW_ANY so osascript writes into an
+        // owned private regular file without symlink races.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW_ANY)
+            .open(&tmp)
+            .map_err(|_| "Couldn’t create temp file.")?;
         let script = r#"on run argv
 try
     set pngData to the clipboard as «class PNGf»
@@ -65,13 +86,19 @@ end run"#;
             .args(["-e", script, "--"])
             .arg(&tmp)
             .output()
-            .map_err(|_| "Couldn’t read clipboard image.")?;
+            .map_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+                "Couldn’t read clipboard image."
+            })?;
         if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "ok" {
             let _ = std::fs::remove_file(&tmp);
             return Err("No PNG image found on clipboard.");
         }
-        let meta = std::fs::metadata(&tmp).map_err(|_| "Couldn’t inspect pasted image.")?;
-        if meta.len() == 0 || meta.len() > 10 * MIB {
+        let meta = std::fs::symlink_metadata(&tmp).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            "Couldn’t inspect pasted image."
+        })?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 10 * MIB {
             let _ = std::fs::remove_file(&tmp);
             return Err("Pasted image must be up to 10 MiB.");
         }
@@ -79,6 +106,7 @@ end run"#;
             path: tmp,
             bytes: meta.len(),
             photo: true,
+            is_temp: true,
         })
     }
     #[cfg(not(target_os = "macos"))]
@@ -138,39 +166,8 @@ pub(super) fn validate_file_choice(path: PathBuf) -> Result<FileChoice, &'static
         path,
         bytes: meta.len(),
         photo,
+        is_temp: false,
     })
-}
-
-pub(super) fn open_external_url(url: &str) -> bool {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return false;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("/usr/bin/open")
-            .arg(url)
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .is_ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = url;
-        false
-    }
 }
 
 pub(super) fn choose() -> Result<Option<FileChoice>, &'static str> {

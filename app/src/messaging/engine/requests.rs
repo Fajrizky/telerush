@@ -1,5 +1,5 @@
 use super::conversation::{Conversation, History};
-use super::td_parse::{build_formatted_text, number, preview, string};
+use super::td_parse::{build_formatted_text, forum_topic_param, number, preview, string};
 use super::{Engine, PAGE};
 use crate::messaging::{ForumTopic, Reaction, Request, Transfer, media};
 use serde_json::{Value, json};
@@ -41,12 +41,16 @@ impl Engine {
         self.viewing_all_messages = false;
         self.topics.clear();
         self.topics_loading = None;
+        self.topics_query.clear();
+        self.create_topic_req = None;
         self.more_topics = false;
         self.topics_offset = (0, 0, 0);
         self.pinned_message = None;
         self.pinned_req = None;
         self.jump_target = None;
         self.messages.clear();
+        self.read_seen.clear();
+        self.read_seen_chats.clear();
         self.history = None;
         self.older = false;
         self.detached = false;
@@ -55,7 +59,7 @@ impl Engine {
     }
 
     pub(super) fn load_topics(&mut self, chat: i64, more: bool) {
-        let (offset_date, offset_message_id, offset_message_thread_id) = if more {
+        let (offset_date, offset_message_id, offset_forum_topic_id) = if more {
             self.topics_offset
         } else {
             self.topics.clear();
@@ -63,15 +67,19 @@ impl Engine {
             self.more_topics = false;
             (0, 0, 0)
         };
+        let query = self.topics_query.clone();
         let tag = self.queue(
             "topics",
             json!({
                 "@type":"getForumTopics",
                 "chat_id":chat,
-                "query":"",
+                "query":query,
+                "icon_custom_emoji_id":0,
+                "exclude_open":false,
+                "exclude_closed":false,
                 "offset_date":offset_date,
                 "offset_message_id":offset_message_id,
-                "offset_message_thread_id":offset_message_thread_id,
+                "offset_forum_topic_id":offset_forum_topic_id,
                 "limit":PAGE
             }),
         );
@@ -81,11 +89,15 @@ impl Engine {
 
     pub(super) fn parse_topic(raw: &Value) -> Option<ForumTopic> {
         let info = &raw["info"];
-        let thread_id = number(&info["message_thread_id"]);
+        let thread_id = match number(&info["forum_topic_id"]) {
+            0 => number(&info["message_thread_id"]),
+            id => id,
+        };
         if thread_id == 0 {
             return None;
         }
         let last_msg = &raw["last_message"];
+        let last_message_id = number(&last_msg["id"]);
         Some(ForumTopic {
             thread_id,
             name: string(&info["name"]).into(),
@@ -93,12 +105,13 @@ impl Engine {
             pinned: raw["is_pinned"] == true,
             closed: info["is_closed"] == true,
             is_general: info["is_general"] == true,
-            preview: if number(&last_msg["id"]) != 0 {
+            preview: if last_message_id != 0 {
                 preview(&last_msg["content"])
             } else {
                 Arc::default()
             },
             last_date: number(&last_msg["date"]),
+            last_message_id,
         })
     }
 
@@ -111,11 +124,11 @@ impl Engine {
     }
 
     pub(super) fn load(&mut self, chat: i64, before: i64) {
-        let request = if let Some(thread_id) = self.active_topic {
+        let request = if let Some(topic_id) = self.active_topic {
             json!({
-                "@type":"getMessageThreadHistory",
+                "@type":"getForumTopicHistory",
                 "chat_id":chat,
-                "message_thread_id":thread_id,
+                "forum_topic_id":topic_id,
                 "from_message_id":before,
                 "offset":0,
                 "limit":PAGE
@@ -185,7 +198,7 @@ impl Engine {
             "@type":"sendMessage","chat_id":chat,"input_message_content":content
         });
         if let Some(tid) = self.active_topic {
-            req["message_thread_id"] = Value::from(tid);
+            req["topic_id"] = forum_topic_param(tid);
         }
         if let Some(reply_id) = reply_to
             && reply_id > 0
@@ -272,15 +285,15 @@ impl Engine {
                     c.row.server_draft = (!trimmed.is_empty()).then(|| Arc::from(trimmed));
                     self.dirty = true;
                 }
-                self.queue(
-                    "draft",
-                    json!({
-                        "@type":"setChatDraftMessage",
-                        "chat_id":chat,
-                        "message_thread_id":thread_id,
-                        "draft_message":draft_message
-                    }),
-                );
+                let mut req = json!({
+                    "@type":"setChatDraftMessage",
+                    "chat_id":chat,
+                    "draft_message":draft_message
+                });
+                if thread_id != 0 {
+                    req["topic_id"] = forum_topic_param(thread_id);
+                }
+                self.queue("draft", req);
             }
             Request::OpenSavedMessages => {
                 if let Some(id) = self
@@ -325,6 +338,9 @@ impl Engine {
                 self.history = None;
                 self.older = false;
                 self.detached = false;
+                if self.topics.is_empty() && self.topics_loading.is_none() {
+                    self.load_topics(chat, false);
+                }
                 self.dirty = true;
             }
             Request::OpenAllMessages(chat) if self.active == Some(chat) => {
@@ -338,6 +354,70 @@ impl Engine {
                     && self.topics_loading.is_none() =>
             {
                 self.load_topics(chat, true);
+            }
+            Request::RefreshTopics(chat) if self.active == Some(chat) => {
+                self.load_topics(chat, false);
+            }
+            Request::SearchTopics { chat, query } if self.active == Some(chat) => {
+                self.topics_query = query.trim().to_owned();
+                self.load_topics(chat, false);
+            }
+            Request::CreateTopic { chat, name } if self.active == Some(chat) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                    self.warn("Enter a topic name of up to 128 characters.");
+                } else {
+                    let tag = self.queue(
+                        "create_topic",
+                        json!({
+                            "@type":"createForumTopic",
+                            "chat_id":chat,
+                            "name":trimmed,
+                            "is_name_implicit":false,
+                            "icon":{"@type":"forumTopicIcon","color":0x6FB9F0,"custom_emoji_id":0}
+                        }),
+                    );
+                    self.create_topic_req = Some(tag);
+                    self.dirty = true;
+                }
+            }
+            Request::ToggleTopicPinned {
+                chat,
+                thread_id,
+                pinned,
+            } if self.active == Some(chat) && thread_id != 0 => {
+                if let Some(topic) = self.topics.get_mut(&thread_id) {
+                    topic.pinned = pinned;
+                    self.dirty = true;
+                }
+                self.queue(
+                    "pin_topic",
+                    json!({
+                        "@type":"toggleForumTopicIsPinned",
+                        "chat_id":chat,
+                        "forum_topic_id":thread_id,
+                        "is_pinned":pinned
+                    }),
+                );
+            }
+            Request::ToggleTopicClosed {
+                chat,
+                thread_id,
+                closed,
+            } if self.active == Some(chat) && thread_id != 0 => {
+                if let Some(topic) = self.topics.get_mut(&thread_id) {
+                    topic.closed = closed;
+                    self.dirty = true;
+                }
+                self.queue(
+                    "close_topic",
+                    json!({
+                        "@type":"toggleForumTopicIsClosed",
+                        "chat_id":chat,
+                        "forum_topic_id":thread_id,
+                        "is_closed":closed
+                    }),
+                );
             }
             Request::SetPinned { chat, pinned } => {
                 if let Some(c) = self.chats.get_mut(&chat)
@@ -420,11 +500,15 @@ impl Engine {
                         .get(&chat)
                         .is_some_and(|c| c.order > 0 || c.archive_order > 0) =>
             {
+                let is_forum = self.chats.get(&chat).is_some_and(|c| c.row.is_forum);
                 if self.active != Some(chat) {
                     self.close();
                     self.active = Some(chat);
                     self.queue("open", json!({"@type":"openChat","chat_id":chat}));
                     self.load_pinned(chat);
+                }
+                if is_forum && self.active_topic.is_none() {
+                    self.viewing_all_messages = true;
                 }
                 self.load_jump(chat, message_id);
             }
@@ -511,6 +595,28 @@ impl Engine {
                             "chat_id":chat,
                             "message_ids":[message],
                             "revoke":true
+                        }),
+                    );
+                }
+            }
+            Request::Resend { chat, message } => {
+                let valid = self.active == Some(chat)
+                    && self.target(chat).is_some_and(|c| c.row.can_send)
+                    && self
+                        .messages
+                        .get(&message)
+                        .is_some_and(|m| m.row.outgoing && m.row.failed && m.row.retry_allowed);
+                if !valid {
+                    self.warn("This message can’t be retried yet.");
+                } else {
+                    self.queue(
+                        "resend",
+                        json!({
+                            "@type":"resendMessages",
+                            "chat_id":chat,
+                            "message_ids":[message],
+                            "quote":null,
+                            "paid_message_star_count":0
                         }),
                     );
                 }
@@ -646,6 +752,7 @@ impl Engine {
                 match self.transfers.download(a) {
                     Ok(v) => {
                         a.status = Transfer::Downloading;
+                        a.progress = None;
                         self.requests.push(v);
                         self.dirty = true;
                     }
@@ -663,28 +770,49 @@ impl Engine {
                     "@type":"sendChatAction","chat_id":chat,"action":{"@type":"chatActionTyping"}
                 });
                 if let Some(tid) = self.active_topic {
-                    req["message_thread_id"] = Value::from(tid);
+                    req["topic_id"] = forum_topic_param(tid);
                 }
                 self.queue("typing", req);
             }
             Request::Read { chat, ids } if self.target(chat).is_some() => {
                 let mut visible = Vec::new();
+                if self.read_seen.contains_key(&chat) {
+                    self.read_seen_chats.retain(|seen_chat| *seen_chat != chat);
+                } else if self.read_seen.len() >= 8
+                    && let Some(oldest) = self.read_seen_chats.pop_front()
+                {
+                    self.read_seen.remove(&oldest);
+                }
+                self.read_seen_chats.push_back(chat);
+                let seen = self.read_seen.entry(chat).or_default();
                 for id in ids {
                     if self
                         .messages
                         .get(&id)
                         .is_some_and(|m| !m.row.outgoing && !m.row.pending && !m.row.failed)
+                        && !seen.contains(&id)
                         && !visible.contains(&id)
                     {
                         visible.push(id);
                     }
                 }
+                for id in &visible {
+                    seen.push_back(*id);
+                    if seen.len() > 2048 {
+                        seen.pop_front();
+                    }
+                }
+                let source = if self.active_topic.is_some() {
+                    "messageSourceForumTopicHistory"
+                } else {
+                    "messageSourceChatHistory"
+                };
                 for chunk in visible.chunks(100) {
                     self.queue(
                         "read",
                         json!({
                             "@type":"viewMessages","chat_id":chat,"message_ids":chunk,
-                            "source":{"@type":"messageSourceChatHistory"},"force_read":false
+                            "source":{"@type":source},"force_read":false
                         }),
                     );
                 }

@@ -787,18 +787,7 @@ impl State {
             return;
         };
         #[cfg(not(test))]
-        if url.starts_with("https://") || url.starts_with("http://") {
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg(&url)
-                .spawn();
-            #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-            #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url])
-                .spawn();
-        }
+        let _ = crate::ui::platform::open_external_url(&url);
         let _ = url;
         if let Some(key) = self.link_return_key.take() {
             tx.focus_when_shown(key, true);

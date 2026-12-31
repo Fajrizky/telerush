@@ -60,6 +60,7 @@ impl Login {
             });
         }
         let mut saved_draft: Option<(i64, i64, String)> = None;
+        Self::restore_edit_draft(i);
         if let Some(old) = i.selected {
             let tid = i.snapshot.active_topic.unwrap_or(0);
             let old_server_draft = i
@@ -92,6 +93,9 @@ impl Login {
             }
         }
         i.last_topic = None;
+        i.topic_search = TextEdit::default();
+        i.new_topic_open = false;
+        i.new_topic_name = TextEdit::default();
         i.selected = id;
         i.account_open = false;
         i.settings_open = false;
@@ -114,7 +118,7 @@ impl Login {
         i.confirm_url = None;
         i.info_open = false;
         i.choosing = None;
-        i.file = None;
+        i.clear_file();
         i.error = None;
         i.focus_message = id.is_some();
         if let Some(id) = id {
@@ -190,6 +194,7 @@ impl Login {
     }
 
     pub(in crate::login) fn save_current_draft(i: &mut Inbox, chat: i64) {
+        Self::restore_edit_draft(i);
         let draft = std::mem::take(&mut i.draft);
         if let Some(tid) = i.snapshot.active_topic {
             if !draft.text.is_empty() {
@@ -201,6 +206,14 @@ impl Login {
             i.drafts.insert(chat, draft);
         } else {
             i.drafts.remove(&chat);
+        }
+    }
+
+    pub(in crate::login) fn restore_edit_draft(i: &mut Inbox) {
+        if i.editing_message.take().is_some()
+            && let Some(draft) = i.edit_draft.take()
+        {
+            i.draft = draft;
         }
     }
 
@@ -231,6 +244,98 @@ impl Login {
         i.error = None;
         tx.focus_when_shown(field_key(chat), true);
         self.request(Request::OpenTopic { chat, thread_id });
+    }
+
+    pub(in crate::login) fn submit_new_topic(&mut self, chat: i64, tx: &mut Tx) {
+        let name = {
+            let Step::Ready(i) = &mut self.step else {
+                return;
+            };
+            if i.selected != Some(chat) || i.new_topic_name.is_composing() {
+                return;
+            }
+            let trimmed = i.new_topic_name.text.trim().to_owned();
+            if trimmed.is_empty() {
+                return;
+            }
+            i.new_topic_name.text.clear();
+            i.new_topic_open = false;
+            trimmed
+        };
+        tx.focus_when_shown(field_key(chat), true);
+        self.request(Request::CreateTopic { chat, name });
+    }
+
+    pub(in crate::login) fn open_topic_context_menu(
+        &mut self,
+        chat: i64,
+        tid: i64,
+        anchor: rune::PointerPress,
+        tx: &mut Tx,
+    ) {
+        let Some(i) = self.inbox() else {
+            return;
+        };
+        let Some(topic) = i.snapshot.topics.iter().find(|t| t.thread_id == tid) else {
+            return;
+        };
+        let is_pinned = topic.pinned;
+        let is_closed = topic.closed;
+        let name = plain_name(&topic.name);
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("open", "Open topic"))
+            .item(PopupItem::new(
+                "pin",
+                if is_pinned {
+                    "Unpin topic"
+                } else {
+                    "Pin topic"
+                },
+            ))
+            .item(PopupItem::new(
+                "close",
+                if is_closed {
+                    "Reopen topic"
+                } else {
+                    "Close topic"
+                },
+            ))
+            .separator()
+            .item(PopupItem::new("copy-name", "Copy topic name"));
+        tx.popup_menu(menu, anchor, move |s: &mut Login, picked, tx| {
+            let Some(action) = picked else {
+                return;
+            };
+            match action {
+                "open" => s.open_topic(chat, tid, tx),
+                "pin" => {
+                    if let Step::Ready(i) = &mut s.step
+                        && let Some(t) = i.snapshot.topics.iter_mut().find(|t| t.thread_id == tid)
+                    {
+                        t.pinned = !is_pinned;
+                    }
+                    s.request(Request::ToggleTopicPinned {
+                        chat,
+                        thread_id: tid,
+                        pinned: !is_pinned,
+                    });
+                }
+                "close" => {
+                    if let Step::Ready(i) = &mut s.step
+                        && let Some(t) = i.snapshot.topics.iter_mut().find(|t| t.thread_id == tid)
+                    {
+                        t.closed = !is_closed;
+                    }
+                    s.request(Request::ToggleTopicClosed {
+                        chat,
+                        thread_id: tid,
+                        closed: !is_closed,
+                    });
+                }
+                "copy-name" => tx.copy(name.clone()),
+                _ => {}
+            }
+        });
     }
 
     pub(in crate::login) fn open_chat_context_menu(
@@ -511,7 +616,7 @@ impl Login {
                 "reply" => {
                     if let Step::Ready(i) = &mut s.step {
                         i.replying_to = Some((chat, reply_info.clone()));
-                        i.editing_message = None;
+                        Self::restore_edit_draft(i);
                         i.selected_message = None;
                         tx.focus(field_key(chat), true);
                     }
@@ -530,6 +635,10 @@ impl Login {
                 }
                 "edit" => {
                     if let Step::Ready(i) = &mut s.step {
+                        if i.editing_message != Some((chat, msg_id)) {
+                            Self::restore_edit_draft(i);
+                            i.edit_draft = Some(std::mem::take(&mut i.draft));
+                        }
                         i.editing_message = Some((chat, msg_id));
                         i.replying_to = None;
                         i.deleting_message = None;
@@ -543,13 +652,11 @@ impl Login {
                     }
                 }
                 "view" => s.open_viewer(chat, msg_id, tx),
-                "download" => {
-                    if s.inbox().and_then(|i| i.active(chat)).is_some() {
-                        s.request(Request::Download {
-                            chat,
-                            message: msg_id,
-                        });
-                    }
+                "download" if s.inbox().and_then(|i| i.active(chat)).is_some() => {
+                    s.request(Request::Download {
+                        chat,
+                        message: msg_id,
+                    });
                 }
                 _ => {}
             }
@@ -621,6 +728,7 @@ impl Login {
         if let Some((edit_chat, message)) = i.editing_message.take()
             && edit_chat == chat
         {
+            i.draft = i.edit_draft.take().unwrap_or_default();
             self.request(Request::Edit {
                 chat,
                 message,
@@ -654,7 +762,7 @@ impl Login {
         match validate_file_choice(first.clone()) {
             Ok(choice) => {
                 i.error = None;
-                i.file = Some(choice);
+                i.set_file(Some(choice));
                 tx.focus_when_shown("Cancel", true);
             }
             Err(err) => {
@@ -667,7 +775,7 @@ impl Login {
         if let Step::Ready(i) = &mut self.step
             && let Some((chat, _)) = i.editing_message.take()
         {
-            i.draft = TextEdit::default();
+            i.draft = i.edit_draft.take().unwrap_or_default();
             tx.focus(field_key(chat), true);
         }
     }
@@ -721,7 +829,7 @@ impl Login {
                     return;
                 }
                 match result {
-                    Ok(file) => i.file = file,
+                    Ok(file) => i.set_file(file),
                     Err(message) => i.error = Some(message),
                 }
                 tx.focus(if i.file.is_some() { "Cancel" } else { "Attach" }, true);
@@ -731,7 +839,7 @@ impl Login {
 
     pub(in crate::login) fn cancel_file(&mut self, tx: &mut Tx) {
         if let Step::Ready(i) = &mut self.step {
-            i.file = None;
+            i.clear_file();
             tx.focus("Attach", true);
         }
     }
@@ -975,6 +1083,7 @@ impl Login {
     pub(in crate::login) fn queue_photo_thumbnails(&mut self) {
         #[cfg(not(test))]
         {
+            const MAX_CONCURRENT_THUMBS: usize = 4;
             let Some(handle) = self.picker.clone() else {
                 return;
             };
@@ -983,6 +1092,9 @@ impl Login {
             };
             let mut to_load = Vec::new();
             for m in &i.snapshot.messages {
+                if i.thumb_pending.len() + to_load.len() >= MAX_CONCURRENT_THUMBS {
+                    break;
+                }
                 if i.thumbnails.len() + i.thumb_pending.len() + to_load.len() >= 64 {
                     break;
                 }
@@ -1019,6 +1131,7 @@ impl Login {
                                     .insert(path, (w, h, Pixels::from_rgba(w, h, rgba)));
                             }
                         }
+                        s.queue_photo_thumbnails();
                     });
                 });
             }
@@ -1026,6 +1139,8 @@ impl Login {
     }
 
     pub(in crate::login) fn open_viewer(&mut self, chat: i64, message_id: i64, tx: &mut Tx) {
+        #[cfg(not(test))]
+        let handle = self.picker.clone();
         let Step::Ready(i) = &mut self.step else {
             return;
         };
@@ -1043,31 +1158,67 @@ impl Login {
                 .mime_type
                 .as_deref()
                 .is_some_and(|mt| mt.starts_with("image/"));
-        let source_path = file.saved_path.as_ref().or(file.local_path.as_ref());
-        let preview = match source_path {
-            Some(path) if is_image => match load_image_preview(path, 800) {
-                Some((width, height, rgba)) => Preview::Image {
-                    width,
-                    height,
-                    rgba,
-                },
-                None => Preview::Unreadable,
-            },
+        let opener_key = format!("view-{chat}-{message_id}");
+        let source_path = file.saved_path.clone().or_else(|| file.local_path.clone());
+        let mut async_image: Option<PathBuf> = None;
+        let preview = match source_path.as_deref() {
+            Some(path) if is_image => {
+                #[cfg(not(test))]
+                let use_async = handle.is_some();
+                #[cfg(test)]
+                let use_async = false;
+                if use_async {
+                    async_image = Some(path.to_path_buf());
+                    Preview::Loading
+                } else {
+                    match load_image_preview(path, 800) {
+                        Some((width, height, rgba)) => Preview::Image {
+                            width,
+                            height,
+                            rgba,
+                        },
+                        None => Preview::Unreadable,
+                    }
+                }
+            }
             Some(path) => read_text_preview(path),
             None => Preview::Unreadable,
         };
         i.viewing_attachment = Some(AttachmentView {
-            opener_key: format!("view-{chat}-{message_id}"),
+            opener_key: opener_key.clone(),
             label: file.label.clone(),
             file_name: file.file_name.clone(),
             mime_type: file.mime_type.clone(),
             size: file.size,
             dimensions: file.dimensions,
-            saved_path: file.saved_path.clone().or_else(|| file.local_path.clone()),
+            saved_path: source_path,
             preview,
         });
         i.viewer_copied = false;
         tx.focus_when_shown("Close viewer", true);
+        #[cfg(not(test))]
+        if let (Some(handle), Some(path)) = (handle, async_image) {
+            std::thread::spawn(move || {
+                let decoded = match load_image_preview(&path, 800) {
+                    Some((width, height, rgba)) => Preview::Image {
+                        width,
+                        height,
+                        rgba,
+                    },
+                    None => Preview::Unreadable,
+                };
+                handle.update(move |s, _| {
+                    if let Step::Ready(i) = &mut s.step
+                        && let Some(view) = &mut i.viewing_attachment
+                        && view.opener_key == opener_key
+                    {
+                        view.preview = decoded;
+                    }
+                });
+            });
+        }
+        #[cfg(test)]
+        let _ = async_image;
     }
 
     pub(in crate::login) fn close_viewer(&mut self, tx: &mut Tx) {
@@ -1145,7 +1296,7 @@ impl Login {
         match read_clipboard_image() {
             Ok(choice) => {
                 i.error = None;
-                i.file = Some(choice);
+                i.set_file(Some(choice));
                 tx.focus_when_shown("Send photo", true);
             }
             Err(note) => {
@@ -1182,7 +1333,9 @@ impl Login {
         // Mounted rows include overscan. Ask the last committed viewport
         // instead, and intersect with the current incoming messages.
         tx.read_anchors("message-rows", 300, move |s: &mut Login, anchors, _| {
-            let Some(i) = s.inbox() else { return };
+            let Step::Ready(i) = &mut s.step else {
+                return;
+            };
             if i.active(chat).is_none() {
                 return;
             }

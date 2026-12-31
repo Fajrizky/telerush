@@ -13,59 +13,7 @@ impl Style {
     pub(super) fn diagnostics_view(self, inbox: &Inbox, settings: AppConfig, width: f32) -> El {
         let diag = &inbox.diagnostics;
         let sys = diag.sys();
-        let latest = diag.latest();
-        let cpu_values: Vec<f32> = diag.samples().iter().map(|s| s.cpu_pct).collect();
-        let has_footprint = latest.and_then(|s| s.footprint_bytes).is_some();
-        let mem_values: Vec<f32> = diag
-            .samples()
-            .iter()
-            .filter_map(|s| {
-                if has_footprint {
-                    s.footprint_bytes.map(|b| b as f32 / (1024.0 * 1024.0))
-                } else {
-                    Some(s.rss_kib as f32 / 1024.0)
-                }
-            })
-            .collect();
-        let cpu_text = latest
-            .map(|s| format!("{:.1}%", s.cpu_pct))
-            .unwrap_or_else(|| "n/a".to_owned());
-        let rss_bytes = latest.map(|s| s.rss_kib.saturating_mul(1024));
-        let rss_text = rss_bytes
-            .map(format_bytes_short)
-            .unwrap_or_else(|| "n/a".to_owned());
-        let peak_rss_text = if diag.peak_rss_kib() > 0 {
-            format_bytes_short(diag.peak_rss_kib().saturating_mul(1024))
-        } else {
-            "n/a".to_owned()
-        };
-        let footprint_text = latest
-            .and_then(|s| s.footprint_bytes)
-            .map(format_bytes_short)
-            .unwrap_or_else(|| "Unavailable".to_owned());
-        let peak_footprint_text = diag
-            .peak_footprint_bytes()
-            .map(format_bytes_short)
-            .unwrap_or_else(|| "Unavailable".to_owned());
-        let total_ram_text = sys
-            .total_ram_bytes
-            .map(format_bytes_short)
-            .unwrap_or_else(|| "n/a".to_owned());
-        let mem_card_title = if has_footprint {
-            "Memory (footprint)"
-        } else {
-            "Memory (RSS)"
-        };
-        let mem_card_value = if has_footprint {
-            format!("{footprint_text} / {total_ram_text}")
-        } else {
-            format!("{rss_text} / {total_ram_text}")
-        };
-        let mem_card_subtitle = if has_footprint {
-            format!("Peak {peak_footprint_text} · RSS {rss_text}")
-        } else {
-            format!("Footprint unavailable · Peak RSS {peak_rss_text}")
-        };
+        let sum = diag.summary("n/a");
         let header = row()
             .key("diagnostics-header")
             .w_full()
@@ -154,7 +102,7 @@ impl Style {
             .border(1.0, Color::srgb(self.divider))
             .child(self.copy("CPU", 13.0, 600.0, self.muted))
             .child(
-                self.copy(cpu_text.clone(), 20.0, 650.0, self.ink)
+                self.copy(sum.cpu_text.clone(), 20.0, 650.0, self.ink)
                     .key("diag-cpu-value"),
             )
             .child(self.copy(
@@ -164,7 +112,7 @@ impl Style {
                 self.muted,
             ))
             .child(diagnostics::sparkline(
-                &cpu_values,
+                &sum.cpu_values,
                 25.0,
                 stroke,
                 fill,
@@ -179,14 +127,14 @@ impl Style {
             .radius(10.0)
             .fill(Color::srgb(self.side))
             .border(1.0, Color::srgb(self.divider))
-            .child(self.copy(mem_card_title, 13.0, 600.0, self.muted))
+            .child(self.copy(sum.mem_card_title, 13.0, 600.0, self.muted))
             .child(
-                self.copy(mem_card_value, 20.0, 650.0, self.ink)
+                self.copy(sum.mem_card_value, 20.0, 650.0, self.ink)
                     .key("diag-mem-value"),
             )
-            .child(self.copy(mem_card_subtitle, 12.0, 400.0, self.muted))
+            .child(self.copy(sum.mem_card_subtitle, 12.0, 400.0, self.muted))
             .child(diagnostics::sparkline(
-                &mem_values,
+                &sum.mem_values,
                 64.0,
                 stroke,
                 fill,
@@ -281,14 +229,14 @@ impl Style {
             .fill(Color::srgb(self.side))
             .border(1.0, Color::srgb(self.divider))
             .child(kv_row("Process", "TeleRush Rune (Live)".to_owned()))
-            .child(kv_row("CPU", cpu_text))
-            .child(kv_row("Physical footprint", footprint_text))
-            .child(kv_row("Peak footprint", peak_footprint_text))
+            .child(kv_row("CPU", sum.cpu_text))
+            .child(kv_row("Physical footprint", sum.footprint_text))
+            .child(kv_row("Peak footprint", sum.peak_footprint_text))
             .child(kv_row(
                 "Resident (RSS)",
-                format!("{rss_text} (peak {peak_rss_text})"),
+                format!("{} (peak {})", sum.rss_text, sum.peak_rss_text),
             ))
-            .child(kv_row("Physical memory", total_ram_text))
+            .child(kv_row("Physical memory", sum.total_ram_text))
             .child(kv_row("Samples", diag.sample_count().to_string()))
             .child(kv_row(
                 "Chats loaded",
@@ -594,8 +542,6 @@ impl Style {
             )
     }
 
-    #[allow(clippy::too_many_arguments)]
-
     pub(super) fn confirm(self, c: &Chat, f: &FileChoice) -> El {
         let id = c.id;
         let filename = plain_name(&f.path.file_name().unwrap_or_default().to_string_lossy());
@@ -726,6 +672,9 @@ impl Style {
                     .wrap(),
             );
         match &v.preview {
+            Preview::Loading => {
+                body = body.child(self.hint("Loading image preview…").key("viewer-loading"));
+            }
             Preview::Text { content, truncated } => {
                 body = body.child(
                     col()
@@ -992,7 +941,15 @@ impl Style {
                             }
                         },
                     ),
-                    Transfer::Downloading => self.copy("Downloading…", 12.0, 400.0, self.muted),
+                    Transfer::Downloading => self.copy(
+                        file.progress.map_or_else(
+                            || "Downloading…".to_owned(),
+                            |p| format!("Downloading · {p}%"),
+                        ),
+                        12.0,
+                        400.0,
+                        self.muted,
+                    ),
                     _ => self.copy("Unavailable", 12.0, 400.0, self.muted),
                 };
                 body = body.child(

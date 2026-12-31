@@ -21,13 +21,14 @@ credential items are retained and never deleted. Account passwords, two-step
 verification credentials, and TDLib sessions remain per-user and are never
 compiled into the app.
 
-The Rune login worker stores TDLib database data in
-`~/Library/Application Support/TeleRush/db/` and local TDLib files in
-`~/Library/Application Support/TeleRush/files/`. These can include
-authentication/session data and downloaded content. The database key is stored
-locally in `~/Library/Application Support/TeleRush/database.key` with `0o600`
-permissions and `O_NOFOLLOW_ANY`; do not assume this protects every file in
-Application Support. Treat the directory as private.
+The Rune login worker stores TDLib database data (chat info, cached messages,
+and file metadata) in `~/Library/Application Support/TeleRush/db/` and local
+TDLib files in `~/Library/Application Support/TeleRush/files/`. These can
+include authentication/session data, cached chat history, and downloaded
+content. The database key is stored locally in
+`~/Library/Application Support/TeleRush/database.key` with `0o600` permissions
+and `O_NOFOLLOW_ANY`; do not assume this protects every file in Application
+Support. Treat the directory as private.
 
 The Rune prototype stores UI preferences (appearance, text size, message
 density, sidebar width, and send shortcut) in
@@ -68,7 +69,7 @@ in reports.
 
 The current alpha candidate is signed ad-hoc, not Developer ID signed and not
 notarized. Its Mach-O deployment metadata and bundle declare a minimum of
-macOS 27.2, but runtime compatibility on that or any lower macOS version has
+macOS 15.0, but runtime compatibility across all supported macOS versions has
 not been validated. The project is unofficial, and release/license review,
 minimum-OS runtime testing, and any distribution/notarization decision remain
 gates; do not interpret this notice as a security audit or legal clearance.

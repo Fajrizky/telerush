@@ -21,6 +21,24 @@ pub(super) fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+pub(super) fn message_forum_topic_id(v: &Value) -> i64 {
+    let topic = &v["topic_id"];
+    if kind(topic) == "messageTopicForum" {
+        let id = number(&topic["forum_topic_id"]);
+        if id != 0 {
+            return id;
+        }
+    }
+    number(&v["message_thread_id"])
+}
+
+pub(super) fn forum_topic_param(topic_id: i64) -> Value {
+    json!({
+        "@type": "messageTopicForum",
+        "forum_topic_id": topic_id
+    })
+}
+
 pub(super) fn text(content: &Value) -> &str {
     if kind(content) == "messageText" {
         return string(&content["text"]["text"]);
@@ -42,6 +60,22 @@ pub(super) fn text(content: &Value) -> &str {
         "messageCall" => "Call",
         "messageLocation" => "Location",
         "messageContact" => "Contact",
+        "messageForumTopicCreated" => "Topic created",
+        "messageForumTopicEdited" => "Topic edited",
+        "messageForumTopicIsClosedToggled" => {
+            if content["is_closed"] == true {
+                "Topic closed"
+            } else {
+                "Topic reopened"
+            }
+        }
+        "messageForumTopicIsHiddenToggled" => {
+            if content["is_hidden"] == true {
+                "General topic hidden"
+            } else {
+                "General topic shown"
+            }
+        }
         _ => "Unsupported message",
     }
 }

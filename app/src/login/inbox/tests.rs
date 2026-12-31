@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use telerush_rune::diagnostics;
 use telerush_rune::messaging::{
     Attachment, Chat, ChatKind, ConnectionState, ContactHit, EntityKind, ForumTopic, Message,
-    Request, RichMedia, Snapshot, TextEntity, Transfer, load_image_preview,
+    ReplyInfo, Request, RichMedia, Snapshot, TextEntity, Transfer, load_image_preview,
 };
 
 fn frame(rt: &mut Runtime<Login>) {
@@ -57,6 +57,7 @@ fn event(rt: &mut Runtime<Login>, active: Option<i64>) {
                 file_id: 1,
                 size: 42,
                 status: Transfer::Available,
+                progress: None,
                 saved_path: None,
                 local_path: None,
             }),
@@ -163,6 +164,7 @@ fn pointer_pages_read_download_and_attachment_confirmation() {
                 Ok(Command::Messaging(Request::Open(1)))
             ));
             event(&mut rt, Some(1));
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
             rt.click("Older");
             assert!(matches!(
                 rx.try_recv(),
@@ -182,7 +184,7 @@ fn pointer_pages_read_download_and_attachment_confirmation() {
             rt.window_focus(true);
             frame(&mut rt);
             assert!(
-                matches!(rx.try_recv(), Ok(Command::Messaging(Request::Read{chat:1,ids})) if ids == [11])
+                matches!(rx.try_recv(), Ok(Command::Messaging(Request::Read { chat: 1, ids })) if ids == [11])
             );
             rt.click("download-1-11");
             assert!(matches!(
@@ -222,6 +224,7 @@ fn pointer_pages_read_download_and_attachment_confirmation() {
                 Ok(Command::Messaging(Request::Open(2)))
             ));
             event(&mut rt, Some(2));
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
             assert!(rt.state.inbox().unwrap().draft.text.is_empty());
             assert_eq!(rt.state.inbox().unwrap().drafts[&1].text, "only here");
             rt.update(|s, _| {
@@ -232,6 +235,7 @@ fn pointer_pages_read_download_and_attachment_confirmation() {
                     path: "sample.jpg".into(),
                     bytes: 1024,
                     photo: true,
+                    is_temp: false,
                 });
             });
             frame(&mut rt);
@@ -278,6 +282,31 @@ fn pending_and_failed_open_keep_selected_chat_identity() {
     frame(&mut rt);
     assert!(rt.find("title").is_some());
     assert!(rt.find("opening").is_some());
+}
+
+#[test]
+fn downloading_attachment_keeps_transfer_element_visible() {
+    let (mut rt, rx) = ready(false, (1000.0, 700.0));
+    rt.click("chat-1");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Messaging(Request::Open(1)))
+    ));
+    event(&mut rt, Some(1));
+    rt.update(|s, _| {
+        let Step::Ready(inbox) = &mut s.step else {
+            panic!()
+        };
+        let attachment = inbox.snapshot.messages[0].attachment.as_mut().unwrap();
+        attachment.status = Transfer::Downloading;
+        attachment.progress = Some(42);
+    });
+    frame(&mut rt);
+
+    assert!(
+        rt.find("transfer").is_some(),
+        "timeline must render the attachment transfer-status element"
+    );
 }
 
 #[test]
@@ -478,6 +507,7 @@ fn synthetic_visual_capture() {
                             path: "synthetic-garden.jpg".into(),
                             bytes: 1024,
                             photo: true,
+                            is_temp: false,
                         });
                     } else if scene == "error" {
                         i.snapshot.notice = Some("Synthetic request failed. Please try again.");
@@ -873,6 +903,7 @@ fn failed_outgoing_retry_and_copy_and_char_counter() {
                 id: 99,
                 outgoing: true,
                 failed: true,
+                retry_allowed: true,
                 text: "Try resending".into(),
                 ..Message::default()
             }],
@@ -895,9 +926,13 @@ fn failed_outgoing_retry_and_copy_and_char_counter() {
     );
     rt.click("retry-1-99");
     frame(&mut rt);
-    assert!(
-        matches!(rx.try_recv(), Ok(Command::Messaging(Request::Send { chat: 1, text })) if text == "Try resending")
-    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Messaging(Request::Resend {
+            chat: 1,
+            message: 99
+        }))
+    ));
     // Character counter appears at >= 3500 chars and limit enforced at > 4096.
     rt.update(|s, _| {
         if let Step::Ready(i) = &mut s.step {
@@ -1197,6 +1232,7 @@ fn attachment_viewer_displays_temp_text_file_and_closes_to_opener() {
                     file_id: 42,
                     size: 27,
                     status: Transfer::Saved,
+                    progress: None,
                     saved_path: Some(txt_clone),
                     local_path: None,
                 }),
@@ -1414,6 +1450,11 @@ fn edit_delete_jump_latest_and_url_confirm() {
     ));
     // Select outgoing message -> Edit loads into composer -> Enter sends Request::Edit.
     rt.click("bubble-1-21");
+    rt.update(|s, _| {
+        if let Step::Ready(i) = &mut s.step {
+            i.draft.text = "unsent composer draft".into();
+        }
+    });
     frame(&mut rt);
     rt.click("edit-1-21");
     frame(&mut rt);
@@ -1430,11 +1471,21 @@ fn edit_delete_jump_latest_and_url_confirm() {
         matches!(rx.try_recv(), Ok(Command::Messaging(Request::Edit { chat: 1, message: 21, text })) if text == "Edited text")
     );
     assert!(rt.find("editing-banner").is_none());
+    assert_eq!(
+        rt.state.inbox().unwrap().draft.text,
+        "unsent composer draft"
+    );
     // Delete shows inline confirm -> Confirm sends Request::Delete.
     rt.click("delete-1-21");
     frame(&mut rt);
     assert!(rt.find("delete-confirm").is_some());
-    rt.click("Confirm delete");
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, n)| { n.value() == Some("Delete this message for everyone?") })
+    );
+    rt.click("Delete message");
     frame(&mut rt);
     assert!(matches!(
         rx.try_recv(),
@@ -1453,6 +1504,98 @@ fn edit_delete_jump_latest_and_url_confirm() {
     assert!(rt.find("url-confirm").is_some());
     key(&mut rt, Key::Escape);
     assert!(rt.find("url-confirm").is_none());
+}
+
+#[test]
+fn editing_preserves_and_restores_composer_draft_on_cancel_and_reply() {
+    let (mut rt, rx) = ready(false, (1000.0, 700.0));
+    rt.click("chat-1");
+    let _ = rx.try_recv();
+    rt.update(|s, tx| {
+        let Step::Ready(i) = &mut s.step else {
+            panic!()
+        };
+        i.snapshot.active = Some(1);
+        i.draft.text = "keep my draft".into();
+        i.snapshot.messages = vec![
+            Message {
+                id: 21,
+                outgoing: true,
+                text: "Original".into(),
+                ..Message::default()
+            },
+            Message {
+                id: 22,
+                outgoing: true,
+                text: "Another message".into(),
+                ..Message::default()
+            },
+        ];
+        tx.focus("draft-1", true);
+    });
+    frame(&mut rt);
+    rt.click("bubble-1-21");
+    rt.click("edit-1-21");
+    frame(&mut rt);
+    assert_eq!(
+        rt.state.inbox().unwrap().edit_draft.as_ref().unwrap().text,
+        "keep my draft"
+    );
+    assert_eq!(rt.state.inbox().unwrap().draft.text, "Original");
+    rt.click("bubble-1-22");
+    rt.click("edit-1-22");
+    frame(&mut rt);
+    assert_eq!(
+        rt.state.inbox().unwrap().edit_draft.as_ref().unwrap().text,
+        "keep my draft"
+    );
+    assert_eq!(rt.state.inbox().unwrap().draft.text, "Another message");
+    rt.click("Cancel edit");
+    frame(&mut rt);
+    assert_eq!(rt.state.inbox().unwrap().draft.text, "keep my draft");
+
+    rt.update(|s, _| {
+        let Step::Ready(i) = &mut s.step else {
+            panic!()
+        };
+        i.edit_draft = Some(std::mem::take(&mut i.draft));
+        i.editing_message = Some((1, 21));
+        i.draft.text = "Edited version".into();
+        Login::restore_edit_draft(i);
+        i.replying_to = Some((
+            1,
+            ReplyInfo {
+                message_id: 11,
+                sender: "Sam".into(),
+                snippet: "Hello".into(),
+            },
+        ));
+    });
+    frame(&mut rt);
+    assert!(rt.state.inbox().unwrap().editing_message.is_none());
+    assert_eq!(rt.state.inbox().unwrap().draft.text, "keep my draft");
+    assert_eq!(
+        rt.state
+            .inbox()
+            .unwrap()
+            .replying_to
+            .as_ref()
+            .map(|r| r.1.message_id),
+        Some(11)
+    );
+    rt.update(|s, tx| {
+        let Step::Ready(i) = &mut s.step else {
+            panic!()
+        };
+        i.replying_to = None;
+        i.draft.text = "chat one draft".into();
+        i.edit_draft = Some(std::mem::take(&mut i.draft));
+        i.editing_message = Some((1, 21));
+        i.draft.text = "edited text".into();
+        s.select(Some(2), tx);
+    });
+    frame(&mut rt);
+    assert_eq!(rt.state.inbox().unwrap().drafts[&1].text, "chat one draft");
 }
 
 #[test]
@@ -1642,6 +1785,7 @@ fn bubbles_wrap_long_text_and_inline_links_within_max_width() {
             i.snapshot.messages = vec![
                 Message {
                     id: 101,
+                    topic_id: None,
                     sender: "Test participant".into(),
                     outgoing: false,
                     text: "Agent butuh public key dari hub. Konfigurasi di /etc/beszel-agent.conf (EnvironmentFile). Isi file tersebut perlu KEY atau KEY_FILE + HUB_URL (jika hub remote).".into(),
@@ -1651,6 +1795,7 @@ fn bubbles_wrap_long_text_and_inline_links_within_max_width() {
                     rich_media: None,
                     pending: false,
                     failed: false,
+                    retry_allowed: false,
                     attachment: None,
                     date: 0,
                     edited: false,
@@ -1658,6 +1803,7 @@ fn bubbles_wrap_long_text_and_inline_links_within_max_width() {
                 },
                 Message {
                     id: 102,
+                    topic_id: None,
                     sender: "Test participant".into(),
                     outgoing: false,
                     text: "• Hub URL (misal http://hub-ip:8090)\nhttps://example.invalid/"
@@ -1672,6 +1818,7 @@ fn bubbles_wrap_long_text_and_inline_links_within_max_width() {
                     rich_media: None,
                     pending: false,
                     failed: false,
+                    retry_allowed: false,
                     attachment: None,
                     date: 0,
                     edited: false,
@@ -1679,6 +1826,7 @@ fn bubbles_wrap_long_text_and_inline_links_within_max_width() {
                 },
                 Message {
                     id: 103,
+                    topic_id: None,
                     sender: "You".into(),
                     outgoing: true,
                     text: "Hi".into(),
@@ -1688,6 +1836,7 @@ fn bubbles_wrap_long_text_and_inline_links_within_max_width() {
                     rich_media: None,
                     pending: false,
                     failed: false,
+                    retry_allowed: false,
                     attachment: None,
                     date: 0,
                     edited: false,
@@ -1910,6 +2059,125 @@ fn community_forum_topics_navigation_draft_isolation_and_readonly_channel() {
 }
 
 #[test]
+fn community_topic_search_create_context_menu_and_all_messages_badge() {
+    let (mut rt, rx) = ready(false, (1000.0, 700.0));
+    rt.update(|s, _| {
+        if let Step::Ready(i) = &mut s.step {
+            i.snapshot.chats = vec![Chat {
+                id: 10,
+                title: "TeleRush Community".into(),
+                kind: ChatKind::Forum,
+                is_forum: true,
+                member_count: 140,
+                can_send: true,
+                can_create_topics: true,
+                ..Default::default()
+            }];
+            i.selected = Some(10);
+            i.snapshot.active = Some(10);
+            i.snapshot.topics = vec![
+                ForumTopic {
+                    thread_id: 1,
+                    name: "General".into(),
+                    is_general: true,
+                    preview: "Welcome".into(),
+                    ..Default::default()
+                },
+                ForumTopic {
+                    thread_id: 2,
+                    name: "Design".into(),
+                    preview: "Spacing".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+    });
+    frame(&mut rt);
+
+    // Search topics filters locally.
+    assert!(rt.find("topic-search").is_some());
+    rt.update(|s, _| {
+        if let Step::Ready(i) = &mut s.step {
+            i.topic_search.text = "des".into();
+        }
+    });
+    frame(&mut rt);
+    assert!(rt.find("topic-10-1").is_none());
+    assert!(rt.find("topic-10-2").is_some());
+
+    // Clear topic search restores all topics.
+    rt.click("Clear topic search");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Messaging(Request::SearchTopics { chat: 10, query })) if query.is_empty()
+    ));
+    frame(&mut rt);
+    assert!(rt.find("topic-10-1").is_some());
+
+    // New topic inline bar submits Request::CreateTopic.
+    rt.click("new-topic-btn");
+    frame(&mut rt);
+    assert!(rt.find("new-topic-input").is_some());
+    rt.update(|s, _| {
+        if let Step::Ready(i) = &mut s.step {
+            i.new_topic_name.text = "Releases".into();
+        }
+    });
+    frame(&mut rt);
+    rt.click("create-topic-submit");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Messaging(Request::CreateTopic { chat: 10, name })) if name == "Releases"
+    ));
+
+    // Topic row context menu pins topic.
+    frame(&mut rt);
+    let (x, y) = rt.find("topic-10-2").expect("missing topic-10-2");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    frame(&mut rt);
+    assert!(rt.popup_menu().is_some());
+    rt.resolve_popup(Some("pin")).unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Messaging(Request::ToggleTopicPinned {
+            chat: 10,
+            thread_id: 2,
+            pinned: true
+        }))
+    ));
+
+    // All messages view shows clickable topic badge on messages.
+    rt.click("all-messages");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Messaging(Request::OpenAllMessages(10)))
+    ));
+    rt.update(|s, _| {
+        if let Step::Ready(i) = &mut s.step {
+            i.snapshot.messages = vec![Message {
+                id: 50,
+                topic_id: Some(2),
+                sender: "Alice".into(),
+                text: "Check spacing".into(),
+                ..Default::default()
+            }];
+        }
+    });
+    frame(&mut rt);
+    assert!(rt.find("msg-topic-50-2").is_some());
+    rt.click("msg-topic-50-2");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Messaging(Request::OpenTopic {
+            chat: 10,
+            thread_id: 2
+        }))
+    ));
+    assert_eq!(rt.key_warnings().unwrap(), &[] as &[String]);
+}
+
+#[test]
 fn sidebar_chat_right_click_context_menu() {
     let (mut rt, rx) = ready(false, (1000.0, 700.0));
     let (x, y) = rt.find("chat-1").expect("missing chat-1");
@@ -2105,6 +2373,7 @@ fn photo_thumbnail_and_image_viewer_render_safely() {
                 file_id: 99,
                 size: bmp.len() as u64,
                 status: Transfer::Saved,
+                progress: None,
                 saved_path: Some(path_clone.clone()),
                 local_path: Some(path_clone),
             });

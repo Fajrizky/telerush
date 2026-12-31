@@ -1,6 +1,7 @@
 use super::super::{Chat, ChatKind, Message, media};
 use super::td_parse::{
-    kind, list, number, parse_entities, parse_reactions, parse_rich_media, preview, string, text,
+    kind, list, message_forum_topic_id, number, parse_entities, parse_reactions, parse_rich_media,
+    preview, string, text,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -46,6 +47,7 @@ impl Conversation {
         self.row.can_send = p["can_send_basic_messages"] == true;
         self.row.can_photo = p["can_send_photos"] == true;
         self.row.can_document = p["can_send_documents"] == true;
+        self.row.can_create_topics = p["can_create_topics"] == true;
     }
 
     pub(super) fn settings(&mut self, s: &Value) {
@@ -107,6 +109,7 @@ pub(super) struct Entry {
 impl Entry {
     pub(super) fn new(v: &Value) -> Self {
         let state = kind(&v["sending_state"]);
+        let retry_after = number(&v["sending_state"]["retry_after"]);
         let reply_to_id = match number(&v["reply_to"]["message_id"]) {
             0 => number(&v["reply_to_message_id"]),
             id => id,
@@ -117,14 +120,19 @@ impl Entry {
             && v["is_secret"] != true
             && v["has_protected_content"] != true
             && v["self_destruct_in"].as_f64().unwrap_or_default() == 0.0;
+        let raw_topic_id = message_forum_topic_id(v);
         Self {
             row: Message {
                 id: number(&v["id"]),
+                topic_id: (raw_topic_id != 0).then_some(raw_topic_id),
                 date: number(&v["date"]),
                 edited: number(&v["edit_date"]) > 0,
                 outgoing: v["is_outgoing"] == true,
                 pending: state == "messageSendingStatePending",
                 failed: state == "messageSendingStateFailed",
+                retry_allowed: state == "messageSendingStateFailed"
+                    && v["sending_state"]["can_retry"] == true
+                    && retry_after <= 0,
                 text: text(&v["content"]).into(),
                 entities: parse_entities(&v["content"]),
                 reactions: parse_reactions(&v["interaction_info"]),

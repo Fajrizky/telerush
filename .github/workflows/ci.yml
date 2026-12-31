@@ -11,18 +11,22 @@ permissions:
 jobs:
   checks:
     # Runs synthetic offline unit tests only. Never invoke `--login` or connect to Telegram in CI.
-    runs-on: macos-15
+    # Use the Intel macOS image: arm64 macOS hosted runners are frequently capacity-constrained.
+    runs-on: macos-15-intel
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Install stable Rust with rustfmt
+      - name: Install stable Rust with rustfmt and clippy
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Check app formatting
         run: cargo fmt --manifest-path app/Cargo.toml -- --check
+
+      - name: Lint app with clippy
+        run: cargo clippy --locked --manifest-path app/Cargo.toml --all-targets -- -D warnings
 
       - name: Test app
         run: cargo test --locked --manifest-path app/Cargo.toml
@@ -41,3 +45,47 @@ jobs:
 
       - name: Check TDLib build script syntax
         run: bash -n native/tdlib/build.sh
+
+  checks-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libwayland-dev libxkbcommon-dev \
+            libfontconfig1-dev libfreetype6-dev libglib2.0-dev \
+            libatk1.0-dev libdbus-1-dev libvulkan-dev
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test app (Linux)
+        run: cargo test --locked --manifest-path app/Cargo.toml
+
+      - name: Test TDLib crate (Linux)
+        run: cargo test --offline --manifest-path native/tdlib/Cargo.toml
+
+      - name: Test fixtures (Linux)
+        run: cargo test --locked --manifest-path fixtures/Cargo.toml
+
+  checks-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test app (Windows)
+        run: cargo test --locked --manifest-path app/Cargo.toml
+
+      - name: Test TDLib crate (Windows)
+        run: cargo test --offline --manifest-path native/tdlib/Cargo.toml
+
+      - name: Test fixtures (Windows)
+        run: cargo test --locked --manifest-path fixtures/Cargo.toml

@@ -2,13 +2,15 @@ use super::super::super::*;
 use super::super::platform::{open_in_player, reveal_in_finder};
 use super::super::state::{
     Inbox, attachment_summary, field_key, message_key, message_meta_text, messages_version,
-    opening_status, plain_name, timeline_key,
+    opening_status, plain_name, timeline_key, topic_key,
 };
 use crate::ui::format::{MIB, day_key, format_divider_date, now_unix};
 use crate::ui::rich_text::{InlineSpan, RichBlock, parse_rich_blocks};
 use rune::{
-    Link, LinkPaint, LiveRegion, MaintainVisibleContentPosition, Pixels, Span, SurfaceFit, rich,
+    Link, LinkPaint, LiveRegion, MaintainVisibleContentPosition, Pixels, ScrollSource, Span,
+    SurfaceFit, rich,
 };
+use std::rc::Rc;
 use telerush_rune::icons::IconKind;
 use telerush_rune::messaging::{
     ChatKind, EntityKind, Message, ReplyInfo, Request, RichMedia, Transfer, is_safe_download_path,
@@ -17,6 +19,7 @@ use telerush_rune::messaging::{
 use super::Style;
 
 impl Style {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn message(
         self,
         chat: i64,
@@ -29,6 +32,7 @@ impl Style {
         highlighted_message: Option<i64>,
         copied: bool,
         thumb: Option<&(u32, u32, Pixels)>,
+        topic_badge: Option<(i64, String)>,
     ) -> El {
         let m = &messages[n];
         let id = m.id;
@@ -113,6 +117,19 @@ impl Style {
                 .selection_color(self.selection_fill())
                 .wrap_anywhere()
                 .shrink(),
+            );
+        }
+        if let Some((tid, topic_name)) = topic_badge {
+            item = item.child(
+                row()
+                    .key(format!("msg-topic-{id}-{tid}"))
+                    .role("button")
+                    .label(format!("Open topic {topic_name}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, Color::srgb(self.teal))
+                    .on_press(move |s: &mut Login, tx: &mut Tx| s.open_topic(chat, tid, tx))
+                    .child(self.copy(format!("# {topic_name}"), 12.0, 600.0, self.teal)),
             );
         }
         if let Some(reply) = &m.reply_to {
@@ -504,7 +521,15 @@ impl Style {
                     },
                 )),
                 Transfer::Downloading => self
-                    .copy("Downloading…", 13.0, 400.0, self.muted)
+                    .copy(
+                        file.progress.map_or_else(
+                            || "Downloading…".to_owned(),
+                            |p| format!("Downloading · {p}%"),
+                        ),
+                        13.0,
+                        400.0,
+                        self.muted,
+                    )
                     .key("transfer"),
                 Transfer::Saved => {
                     let mut saved_actions =
@@ -618,8 +643,15 @@ impl Style {
             }
             item = item.child(r_row);
         }
-        if m.failed && !m.text.is_empty() && can_send {
-            let retry_text = m.text.to_string();
+        if m.failed && !m.retry_allowed {
+            item = item.child(
+                self.copy("This message can’t be retried.", 13.0, 400.0, self.muted)
+                    .key("retry-unavailable")
+                    .wrap_anywhere()
+                    .shrink(),
+            );
+        }
+        if m.failed && m.retry_allowed && can_send {
             item = item.child(row().key("retry-row").child(self.icon_button(
                 format!("retry-{chat}-{id}"),
                 "Retry sending message",
@@ -628,15 +660,7 @@ impl Style {
                 false,
                 true,
                 move |s, _| {
-                    if s.inbox()
-                        .and_then(|i| i.active(chat))
-                        .is_some_and(|c| c.can_send)
-                    {
-                        s.request(Request::Send {
-                            chat,
-                            text: retry_text.clone(),
-                        });
-                    }
+                    s.request(Request::Resend { chat, message: id });
                 },
             )));
         }
@@ -672,7 +696,7 @@ impl Style {
                     move |s, tx| {
                         if let Step::Ready(i) = &mut s.step {
                             i.replying_to = Some((chat, reply_info.clone()));
-                            i.editing_message = None;
+                            Login::restore_edit_draft(i);
                             i.selected_message = None;
                             tx.focus(field_key(chat), true);
                         }
@@ -715,6 +739,10 @@ impl Style {
                         true,
                         move |s, tx| {
                             if let Step::Ready(i) = &mut s.step {
+                                if i.editing_message != Some((chat, id)) {
+                                    Login::restore_edit_draft(i);
+                                    i.edit_draft = Some(std::mem::take(&mut i.draft));
+                                }
                                 i.editing_message = Some((chat, id));
                                 i.deleting_message = None;
                                 i.draft.text = edit_text.clone();
@@ -841,12 +869,35 @@ impl Style {
             if !snap.topics.is_empty() {
                 subtitle_parts.push(format!("{} topics", snap.topics.len()));
             }
+            if c.can_create_topics {
+                controls = controls.child(self.button_with_key(
+                    "new-topic-btn",
+                    "New topic",
+                    true,
+                    |s, tx| {
+                        if let Step::Ready(i) = &mut s.step {
+                            i.new_topic_open = !i.new_topic_open;
+                            if i.new_topic_open {
+                                tx.focus_when_shown("new-topic-input", true);
+                            } else {
+                                i.new_topic_name.text.clear();
+                            }
+                        }
+                    },
+                ));
+            }
             controls = controls
                 .child(
                     self.button_with_key("all-messages", "All messages", true, move |s, tx| {
                         s.open_all_messages(id, tx)
                     }),
                 )
+                .child(self.button_with_key(
+                    "refresh-topics",
+                    "Refresh",
+                    !snap.loading_topics,
+                    move |s, _| s.request(Request::RefreshTopics(id)),
+                ))
                 .child(self.icon_button(
                     "Info",
                     "Info",
@@ -856,6 +907,105 @@ impl Style {
                     true,
                     Login::toggle_info,
                 ));
+            let filtered_topics = i.filtered_topics();
+            let topic_ids = Rc::new(
+                filtered_topics
+                    .iter()
+                    .map(|t| t.thread_id)
+                    .collect::<Vec<_>>(),
+            );
+            let topic_ids_for_search = Rc::clone(&topic_ids);
+            let search_field = text_input(
+                &i.topic_search,
+                TextStyle::new(14.0 * self.scale, 400.0).lh(19.0 * self.scale),
+            )
+            .key("topic-search")
+            .label("Search topics")
+            .placeholder("Search topics", Color::srgb(self.muted))
+            .single_line()
+            .color(Color::srgb(self.ink))
+            .w_full()
+            .on_edit_opt(|s: &mut Login| match &mut s.step {
+                Step::Ready(i) => Some(&mut i.topic_search),
+                _ => None,
+            })
+            .on_escape(move |s: &mut Login, tx| {
+                let had_text = if let Step::Ready(i) = &mut s.step {
+                    let had = !i.topic_search.text.is_empty();
+                    i.topic_search.text.clear();
+                    had
+                } else {
+                    false
+                };
+                if had_text {
+                    s.request(Request::SearchTopics {
+                        chat: id,
+                        query: String::new(),
+                    });
+                    tx.focus("topic-search", true);
+                }
+            })
+            .on_key_preview(move |_: &mut Login, key, tx| {
+                if matches!(key.key, Key::Down)
+                    && let Some(&first_tid) = topic_ids_for_search.first()
+                {
+                    tx.scroll_into_view(topic_key(id, first_tid));
+                    tx.focus_when_shown(topic_key(id, first_tid), true);
+                    return true;
+                }
+                false
+            })
+            .on_submit(move |s: &mut Login, _| {
+                if let Some(q) = s
+                    .inbox()
+                    .filter(|i| !i.topic_search.is_composing())
+                    .map(|i| i.topic_search.text.trim().to_owned())
+                {
+                    s.request(Request::SearchTopics { chat: id, query: q });
+                }
+            });
+            let mut search_box = row()
+                .key("topic-search-bar")
+                .w_full()
+                .min_h(44.0)
+                .pl(10.0)
+                .pr(if i.topic_search.text.is_empty() {
+                    10.0
+                } else {
+                    2.0
+                })
+                .gap(6.0)
+                .center_y()
+                .radius(8.0)
+                .fill(Color::srgb(self.paper))
+                .border(1.0, Color::srgb(self.divider))
+                .focus_within_ring(2.0, 2.0, Color::srgb(self.teal))
+                .child(icons::render(
+                    IconKind::Search,
+                    15.0,
+                    Color::srgb(self.muted),
+                ))
+                .child(row().grow(1.0).shrink().center_y().child(search_field));
+            if !i.topic_search.text.is_empty() {
+                search_box = search_box.child(self.icon_button(
+                    "Clear topic search",
+                    "Clear topic search",
+                    IconKind::Close,
+                    false,
+                    false,
+                    true,
+                    move |s, tx| {
+                        if let Step::Ready(i) = &mut s.step {
+                            i.topic_search.text.clear();
+                        }
+                        s.request(Request::SearchTopics {
+                            chat: id,
+                            query: String::new(),
+                        });
+                        tx.focus("topic-search", true);
+                    },
+                ));
+            }
             let mut list_body = col()
                 .key("topics-list")
                 .w_full()
@@ -874,16 +1024,35 @@ impl Style {
                         .px(8.0)
                         .py(6.0),
                 );
-            } else if snap.topics.is_empty() {
+            } else if filtered_topics.is_empty() {
+                let empty_msg = if !i.topic_search.text.trim().is_empty() {
+                    "No matching topics."
+                } else {
+                    "No topics yet."
+                };
                 list_body = list_body.child(
-                    self.hint("No topics yet.")
-                        .key("topics-empty")
+                    row()
+                        .w_full()
                         .px(8.0)
-                        .py(6.0),
+                        .py(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(self.hint(empty_msg).key("topics-empty"))
+                        .child(
+                            self.button_with_key("retry-topics", "Retry", true, move |s, _| {
+                                s.request(Request::RefreshTopics(id))
+                            }),
+                        ),
                 );
             }
-            for topic in &snap.topics {
-                list_body = list_body.child(self.topic_row(id, topic));
+            for (pos, topic) in filtered_topics.iter().enumerate() {
+                let draft = i
+                    .topic_drafts
+                    .get(&(id, topic.thread_id))
+                    .map(|d| d.text.trim())
+                    .filter(|s| !s.is_empty());
+                list_body =
+                    list_body.child(self.topic_row(id, topic, pos, Rc::clone(&topic_ids), draft));
             }
             if snap.more_topics && !snap.loading_topics {
                 list_body = list_body.child(row().px(4.0).py(6.0).child(self.button_with_key(
@@ -893,7 +1062,7 @@ impl Style {
                     move |s, _| s.request(Request::MoreTopics(id)),
                 )));
             }
-            return pane
+            let mut out = pane
                 .child(controls)
                 .child(
                     self.hint(subtitle_parts.join(" · "))
@@ -902,8 +1071,72 @@ impl Style {
                         .pb(6.0)
                         .live_region(LiveRegion::Polite),
                 )
-                .child(self.hline())
-                .child(list_body);
+                .child(row().w_full().px(12.0).pb(8.0).child(search_box));
+            if i.new_topic_open {
+                let name_input = text_input(
+                    &i.new_topic_name,
+                    TextStyle::new(14.0 * self.scale, 400.0).lh(19.0 * self.scale),
+                )
+                .key("new-topic-input")
+                .label("New topic name")
+                .placeholder("Topic name", Color::srgb(self.muted))
+                .single_line()
+                .color(Color::srgb(self.ink))
+                .w_full()
+                .on_edit_opt(|s: &mut Login| match &mut s.step {
+                    Step::Ready(i) => Some(&mut i.new_topic_name),
+                    _ => None,
+                })
+                .on_escape(|s: &mut Login, tx| {
+                    if let Step::Ready(i) = &mut s.step {
+                        i.new_topic_open = false;
+                        i.new_topic_name.text.clear();
+                    }
+                    tx.focus("new-topic-btn", true);
+                })
+                .on_submit(move |s: &mut Login, tx| s.submit_new_topic(id, tx));
+                out = out.child(
+                    row()
+                        .key("new-topic-bar")
+                        .w_full()
+                        .px(12.0)
+                        .pb(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .shrink()
+                                .min_h(44.0)
+                                .px(10.0)
+                                .center_y()
+                                .radius(8.0)
+                                .fill(Color::srgb(self.paper))
+                                .border(1.0, Color::srgb(self.divider))
+                                .focus_within_ring(2.0, 2.0, Color::srgb(self.teal))
+                                .child(name_input),
+                        )
+                        .child(self.button_with_key(
+                            "create-topic-submit",
+                            "Create",
+                            !i.new_topic_name.text.trim().is_empty(),
+                            move |s, tx| s.submit_new_topic(id, tx),
+                        ))
+                        .child(self.button_with_key(
+                            "create-topic-cancel",
+                            "Cancel",
+                            true,
+                            |s, tx| {
+                                if let Step::Ready(i) = &mut s.step {
+                                    i.new_topic_open = false;
+                                    i.new_topic_name.text.clear();
+                                }
+                                tx.focus("new-topic-btn", true);
+                            },
+                        )),
+                );
+            }
+            return out.child(self.hline()).child(list_body);
         }
         if let Some(tid) = snap.active_topic {
             let topic_name = snap
@@ -941,30 +1174,32 @@ impl Style {
                 .on_escape(move |s: &mut Login, tx| s.close_topic(id, tx))
                 .child(topic_bar);
         } else if snap.viewing_all_messages && c.is_forum {
-            pane = pane.child(
-                row()
-                    .key("topic-header")
-                    .w_full()
-                    .px(16.0)
-                    .py(4.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(self.icon_text_button(
-                        "back-to-topics",
-                        "Back to topics",
-                        "Topics",
-                        IconKind::Back,
-                        false,
-                        move |s, tx| s.close_topic(id, tx),
-                    ))
-                    .child(
-                        self.copy("All messages", 14.0, 600.0, self.teal)
-                            .key("topic-title")
-                            .grow(1.0)
-                            .shrink()
-                            .truncate(),
-                    ),
-            );
+            pane = pane
+                .on_escape(move |s: &mut Login, tx| s.close_topic(id, tx))
+                .child(
+                    row()
+                        .key("topic-header")
+                        .w_full()
+                        .px(16.0)
+                        .py(4.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(self.icon_text_button(
+                            "back-to-topics",
+                            "Back to topics",
+                            "Topics",
+                            IconKind::Back,
+                            false,
+                            move |s, tx| s.close_topic(id, tx),
+                        ))
+                        .child(
+                            self.copy("All messages", 14.0, 600.0, self.teal)
+                                .key("topic-title")
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        ),
+                );
         }
         let busy = snap.loading_history;
         controls = controls
@@ -1291,6 +1526,13 @@ impl Style {
                 .label("Messages")
                 .focus_ring(2.0, -2.0, Color::srgb(self.teal))
                 .scroll(ScrollSpec::stick_bottom())
+                .on_scroll_offset_state(|s: &mut Login, pos, tx| {
+                    if pos.source == ScrollSource::Direct
+                        && let Some(chat) = s.inbox().and_then(|i| i.selected)
+                    {
+                        s.read_visible(chat, tx);
+                    }
+                })
                 .maintain_visible_content_position(MaintainVisibleContentPosition::follow_bottom(
                     4.0,
                 ))
@@ -1322,6 +1564,18 @@ impl Style {
                                         let p = a.saved_path.as_ref().or(a.local_path.as_ref())?;
                                         inbox.thumbnails.get(p)
                                     });
+                                let topic_badge = if inbox.snapshot.viewing_all_messages {
+                                    inbox.snapshot.messages[n].topic_id.and_then(|tid| {
+                                        inbox
+                                            .snapshot
+                                            .topics
+                                            .iter()
+                                            .find(|t| t.thread_id == tid)
+                                            .map(|t| (tid, plain_name(&t.name)))
+                                    })
+                                } else {
+                                    None
+                                };
                                 self.message(
                                     id,
                                     can_send,
@@ -1333,6 +1587,7 @@ impl Style {
                                     highlighted_message,
                                     inbox.copied_msg == Some((id, msg_id)),
                                     thumb,
+                                    topic_badge,
                                 )
                             },
                         )

@@ -192,8 +192,8 @@ Desktop notifications are optional and only appear while TeleRush is open. Alert
 
 ```text
 telerush/
+├── app/             # Rust + Rune (leading candidate; live default, --demo offline)
 ├── prototypes/
-│   ├── rune/        # Rust + Rune (leading candidate, has opt-in --login)
 │   ├── blood/       # Blood ui.app (see prototypes/blood/README.md)
 │   ├── iced/        # Rust + Iced 0.14 (see prototypes/iced/README.md)
 │   └── slint/       # Rust + Slint 1.19.1 (see prototypes/slint/README.md)
