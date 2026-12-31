@@ -60,6 +60,7 @@ impl Login {
             });
         }
         let mut saved_draft: Option<(i64, i64, String)> = None;
+        Self::restore_edit_draft(i);
         if let Some(old) = i.selected {
             let tid = i.snapshot.active_topic.unwrap_or(0);
             let old_server_draft = i
@@ -193,6 +194,7 @@ impl Login {
     }
 
     pub(in crate::login) fn save_current_draft(i: &mut Inbox, chat: i64) {
+        Self::restore_edit_draft(i);
         let draft = std::mem::take(&mut i.draft);
         if let Some(tid) = i.snapshot.active_topic {
             if !draft.text.is_empty() {
@@ -204,6 +206,14 @@ impl Login {
             i.drafts.insert(chat, draft);
         } else {
             i.drafts.remove(&chat);
+        }
+    }
+
+    pub(in crate::login) fn restore_edit_draft(i: &mut Inbox) {
+        if i.editing_message.take().is_some()
+            && let Some(draft) = i.edit_draft.take()
+        {
+            i.draft = draft;
         }
     }
 
@@ -606,7 +616,7 @@ impl Login {
                 "reply" => {
                     if let Step::Ready(i) = &mut s.step {
                         i.replying_to = Some((chat, reply_info.clone()));
-                        i.editing_message = None;
+                        Self::restore_edit_draft(i);
                         i.selected_message = None;
                         tx.focus(field_key(chat), true);
                     }
@@ -625,6 +635,10 @@ impl Login {
                 }
                 "edit" => {
                     if let Step::Ready(i) = &mut s.step {
+                        if i.editing_message != Some((chat, msg_id)) {
+                            Self::restore_edit_draft(i);
+                            i.edit_draft = Some(std::mem::take(&mut i.draft));
+                        }
                         i.editing_message = Some((chat, msg_id));
                         i.replying_to = None;
                         i.deleting_message = None;
@@ -714,6 +728,7 @@ impl Login {
         if let Some((edit_chat, message)) = i.editing_message.take()
             && edit_chat == chat
         {
+            i.draft = i.edit_draft.take().unwrap_or_default();
             self.request(Request::Edit {
                 chat,
                 message,
@@ -760,7 +775,7 @@ impl Login {
         if let Step::Ready(i) = &mut self.step
             && let Some((chat, _)) = i.editing_message.take()
         {
-            i.draft = TextEdit::default();
+            i.draft = i.edit_draft.take().unwrap_or_default();
             tx.focus(field_key(chat), true);
         }
     }
@@ -1318,7 +1333,9 @@ impl Login {
         // Mounted rows include overscan. Ask the last committed viewport
         // instead, and intersect with the current incoming messages.
         tx.read_anchors("message-rows", 300, move |s: &mut Login, anchors, _| {
-            let Some(i) = s.inbox() else { return };
+            let Step::Ready(i) = &mut s.step else {
+                return;
+            };
             if i.active(chat).is_none() {
                 return;
             }

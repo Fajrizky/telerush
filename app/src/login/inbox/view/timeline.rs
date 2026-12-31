@@ -7,7 +7,8 @@ use super::super::state::{
 use crate::ui::format::{MIB, day_key, format_divider_date, now_unix};
 use crate::ui::rich_text::{InlineSpan, RichBlock, parse_rich_blocks};
 use rune::{
-    Link, LinkPaint, LiveRegion, MaintainVisibleContentPosition, Pixels, Span, SurfaceFit, rich,
+    Link, LinkPaint, LiveRegion, MaintainVisibleContentPosition, Pixels, ScrollSource, Span,
+    SurfaceFit, rich,
 };
 use std::rc::Rc;
 use telerush_rune::icons::IconKind;
@@ -642,8 +643,15 @@ impl Style {
             }
             item = item.child(r_row);
         }
-        if m.failed && !m.text.is_empty() && can_send {
-            let retry_text = m.text.to_string();
+        if m.failed && !m.retry_allowed {
+            item = item.child(
+                self.copy("This message can’t be retried.", 13.0, 400.0, self.muted)
+                    .key("retry-unavailable")
+                    .wrap_anywhere()
+                    .shrink(),
+            );
+        }
+        if m.failed && m.retry_allowed && can_send {
             item = item.child(row().key("retry-row").child(self.icon_button(
                 format!("retry-{chat}-{id}"),
                 "Retry sending message",
@@ -652,15 +660,7 @@ impl Style {
                 false,
                 true,
                 move |s, _| {
-                    if s.inbox()
-                        .and_then(|i| i.active(chat))
-                        .is_some_and(|c| c.can_send)
-                    {
-                        s.request(Request::Send {
-                            chat,
-                            text: retry_text.clone(),
-                        });
-                    }
+                    s.request(Request::Resend { chat, message: id });
                 },
             )));
         }
@@ -696,7 +696,7 @@ impl Style {
                     move |s, tx| {
                         if let Step::Ready(i) = &mut s.step {
                             i.replying_to = Some((chat, reply_info.clone()));
-                            i.editing_message = None;
+                            Login::restore_edit_draft(i);
                             i.selected_message = None;
                             tx.focus(field_key(chat), true);
                         }
@@ -739,6 +739,10 @@ impl Style {
                         true,
                         move |s, tx| {
                             if let Step::Ready(i) = &mut s.step {
+                                if i.editing_message != Some((chat, id)) {
+                                    Login::restore_edit_draft(i);
+                                    i.edit_draft = Some(std::mem::take(&mut i.draft));
+                                }
                                 i.editing_message = Some((chat, id));
                                 i.deleting_message = None;
                                 i.draft.text = edit_text.clone();
@@ -1522,6 +1526,13 @@ impl Style {
                 .label("Messages")
                 .focus_ring(2.0, -2.0, Color::srgb(self.teal))
                 .scroll(ScrollSpec::stick_bottom())
+                .on_scroll_offset_state(|s: &mut Login, pos, tx| {
+                    if pos.source == ScrollSource::Direct
+                        && let Some(chat) = s.inbox().and_then(|i| i.selected)
+                    {
+                        s.read_visible(chat, tx);
+                    }
+                })
                 .maintain_visible_content_position(MaintainVisibleContentPosition::follow_bottom(
                     4.0,
                 ))

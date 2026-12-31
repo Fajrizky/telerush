@@ -49,6 +49,8 @@ impl Engine {
         self.pinned_req = None;
         self.jump_target = None;
         self.messages.clear();
+        self.read_seen.clear();
+        self.read_seen_chats.clear();
         self.history = None;
         self.older = false;
         self.detached = false;
@@ -597,6 +599,28 @@ impl Engine {
                     );
                 }
             }
+            Request::Resend { chat, message } => {
+                let valid = self.active == Some(chat)
+                    && self.target(chat).is_some_and(|c| c.row.can_send)
+                    && self
+                        .messages
+                        .get(&message)
+                        .is_some_and(|m| m.row.outgoing && m.row.failed && m.row.retry_allowed);
+                if !valid {
+                    self.warn("This message can’t be retried yet.");
+                } else {
+                    self.queue(
+                        "resend",
+                        json!({
+                            "@type":"resendMessages",
+                            "chat_id":chat,
+                            "message_ids":[message],
+                            "quote":null,
+                            "paid_message_star_count":0
+                        }),
+                    );
+                }
+            }
             Request::Forward {
                 from_chat,
                 message_id,
@@ -752,14 +776,30 @@ impl Engine {
             }
             Request::Read { chat, ids } if self.target(chat).is_some() => {
                 let mut visible = Vec::new();
+                if self.read_seen.contains_key(&chat) {
+                    self.read_seen_chats.retain(|seen_chat| *seen_chat != chat);
+                } else if self.read_seen.len() >= 8
+                    && let Some(oldest) = self.read_seen_chats.pop_front()
+                {
+                    self.read_seen.remove(&oldest);
+                }
+                self.read_seen_chats.push_back(chat);
+                let seen = self.read_seen.entry(chat).or_default();
                 for id in ids {
                     if self
                         .messages
                         .get(&id)
                         .is_some_and(|m| !m.row.outgoing && !m.row.pending && !m.row.failed)
+                        && !seen.contains(&id)
                         && !visible.contains(&id)
                     {
                         visible.push(id);
+                    }
+                }
+                for id in &visible {
+                    seen.push_back(*id);
+                    if seen.len() > 2048 {
+                        seen.pop_front();
                     }
                 }
                 let source = if self.active_topic.is_some() {

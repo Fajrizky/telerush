@@ -11,7 +11,8 @@ permissions:
 jobs:
   checks:
     # Runs synthetic offline unit tests only. Never invoke `--login` or connect to Telegram in CI.
-    runs-on: macos-15
+    # Use the Intel macOS image: arm64 macOS hosted runners are frequently capacity-constrained.
+    runs-on: macos-15-intel
     steps:
       - name: Check out source
         uses: actions/checkout@v4

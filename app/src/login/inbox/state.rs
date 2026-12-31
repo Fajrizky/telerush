@@ -33,6 +33,7 @@ pub(in crate::login) struct Inbox {
     pub(super) highlighted_message: Option<i64>,
     pub(super) copied_msg: Option<(i64, i64)>,
     pub(super) editing_message: Option<(i64, i64)>,
+    pub(super) edit_draft: Option<TextEdit>,
     pub(super) deleting_message: Option<(i64, i64)>,
     pub(super) replying_to: Option<(i64, ReplyInfo)>,
     pub(super) forwarding: Option<(i64, i64, Arc<str>)>,
