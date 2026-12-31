@@ -1,10 +1,12 @@
 use super::{Attachment, Preview, Transfer};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::io::{Read, copy};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -147,18 +149,13 @@ pub(super) fn attachment(content: &Value) -> Option<Attachment> {
     })
 }
 
-#[cfg(unix)]
-use crate::fs_flags::{O_NOFOLLOW_ANY, O_NONBLOCK};
+use crate::fs_open::{OpenMode, open_file};
 
 fn regular(path: &Path) -> Option<(File, u64)> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return None;
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK);
-    let file = opts.open(path).ok()?;
+    let file = open_file(path, OpenMode::ReadNonblocking).ok()?;
     let meta = file.metadata().ok()?;
     #[cfg(unix)]
     let single_link = meta.nlink() == 1;
@@ -220,11 +217,7 @@ fn export(home: &Path, file: &Value) -> Option<PathBuf> {
     let dest = home
         .join("Downloads")
         .join(format!("TeleRush-{nonce:016x}.download"));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(O_NOFOLLOW_ANY);
-    let mut output = opts.open(&dest).ok()?;
+    let mut output = open_file(&dest, OpenMode::CreateNew { mode: 0o600 }).ok()?;
     if copy(&mut source.take(len), &mut output).ok() != Some(len) {
         let _ = std::fs::remove_file(dest);
         return None;

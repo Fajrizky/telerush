@@ -3,14 +3,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(target_os = "macos")]
 use security_framework::passwords::{get_generic_password, set_generic_password};
 use serde_json::{Value, json};
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-use crate::fs_flags::O_NOFOLLOW_ANY;
+use crate::fs_open::{OpenMode, open_file};
 const DATABASE_KEY_FILE: &str = "database.key";
 #[cfg(target_os = "macos")]
 const SERVICE: &str = "io.github.fajrizky.telerush";
@@ -91,11 +90,7 @@ pub(super) fn write(_account: &str, _bytes: &[u8]) -> Result<()> {
 }
 
 fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW_ANY);
-    let mut file = match opts.open(path) {
+    let mut file = match open_file(path, OpenMode::Read) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(KEY),
@@ -117,11 +112,7 @@ fn read_local_key(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 fn write_local_key(path: &Path, key: &[u8; 32]) -> Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(O_NOFOLLOW_ANY);
-    let mut file = opts.open(path).map_err(|_| KEY)?;
+    let mut file = open_file(path, OpenMode::CreateNew { mode: 0o600 }).map_err(|_| KEY)?;
     file.write_all(key).map_err(|_| KEY)?;
     file.sync_all().map_err(|_| KEY)
 }
@@ -177,7 +168,13 @@ pub(super) fn credentials(
     read: impl Fn(&str) -> Result<Option<Vec<u8>>>,
     write: impl Fn(&str, &[u8]) -> Result<()>,
 ) -> Setup<Option<(i32, String)>> {
-    let embedded = option_env!("TELERUSH_API_ID").zip(option_env!("TELERUSH_API_HASH"));
+    let embedded = match (
+        option_env!("TELERUSH_API_ID"),
+        option_env!("TELERUSH_API_HASH"),
+    ) {
+        (Some(id), Some(hash)) => Some((id, hash)),
+        _ => None,
+    };
     credentials_with(cancelled, submitted, read, write, embedded)
 }
 
@@ -545,7 +542,7 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("telerush-cleanup-{}-{nonce}", std::process::id()));
         let home = base.join("home");
-        let root = home.join("Library/Application Support/TeleRush");
+        let root = session_root(&home);
         let target = base.join("outside");
         std::fs::create_dir(&base).unwrap();
         std::fs::create_dir_all(root.join("db")).unwrap();
@@ -575,7 +572,7 @@ mod tests {
             std::process::id()
         ));
         let home = base.join("home");
-        let root = home.join("Library/Application Support/TeleRush");
+        let root = session_root(&home);
         std::fs::create_dir_all(&home).unwrap();
         assert!(!root.exists());
         assert!(remove_session_data(&root, &home).is_ok());

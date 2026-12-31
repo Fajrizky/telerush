@@ -1,8 +1,8 @@
 //! Architecture-correct POSIX open(2) flags shared across storage, settings, and media.
 //!
 //! macOS supports `O_NOFOLLOW_ANY` (rejecting symlinks in every path component).
-//! Linux `O_NOFOLLOW` is architecture-specific: `0x20000` on x86/x86_64 and
-//! `0x8000` on aarch64.
+//! Linux `O_NOFOLLOW` rejects only a symlink at the final component; use
+//! `crate::fs_open` for descriptor-relative all-component protection.
 
 #[cfg(target_os = "macos")]
 pub(crate) const O_NOFOLLOW_ANY: i32 = 0x20000000;

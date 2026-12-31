@@ -1,12 +1,11 @@
 use serde_json::{Value, json};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
-use crate::fs_flags::O_NOFOLLOW_ANY;
+use crate::fs_open::{OpenMode, open_file};
 #[cfg(target_os = "macos")]
 const SETTINGS_REL: &str = "Library/Application Support/TeleRush/settings.json";
 #[cfg(target_os = "linux")]
@@ -271,11 +270,7 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        opts.custom_flags(O_NOFOLLOW_ANY);
-        let Ok(file) = opts.open(path) else {
+        let Ok(file) = open_file(path, OpenMode::Read) else {
             return Self::default();
         };
         let Ok(meta) = file.metadata() else {
@@ -324,11 +319,7 @@ impl AppConfig {
         });
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600).custom_flags(O_NOFOLLOW_ANY);
-        let mut file = opts.open(path)?;
+        let mut file = open_file(path, OpenMode::CreateTruncate { mode: 0o600 })?;
         #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&bytes)?;

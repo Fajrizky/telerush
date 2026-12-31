@@ -1,14 +1,8 @@
 use rune::Pixels;
 use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use telerush_fixtures::{MAX_WINDOW, MESSAGES_PER_CHAT as HISTORY};
+use telerush_rune::fs_open::{OpenMode, open_file};
 
-// Darwin <sys/fcntl.h>: reject symlinks in any path component at open time.
-#[cfg(target_os = "macos")]
-pub(in crate::demo) const O_NOFOLLOW_ANY: i32 = 0x20000000;
-#[cfg(all(unix, not(target_os = "macos")))]
-pub(in crate::demo) const O_NOFOLLOW_ANY: i32 = 0x20000;
 pub(in crate::demo) const MAX_DROP_BYTES: u64 = 20 * 1024 * 1024;
 pub(in crate::demo) const INFO_DRAWER_BREAKPOINT: f32 = 960.0;
 
@@ -215,13 +209,8 @@ pub(in crate::demo) fn read_dropped_file(
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DROP_BYTES {
         return Err("Choose a nonempty regular file up to 20 MiB.");
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(O_NOFOLLOW_ANY);
-    let mut file = opts
-        .open(path)
-        .map_err(|_| "Couldn't open dropped file safely.")?;
+    let mut file =
+        open_file(path, OpenMode::Read).map_err(|_| "Couldn't open dropped file safely.")?;
     let mut buf = vec![0u8; MAX_PREVIEW_BYTES.min(meta.len() as usize)];
     let n = file
         .read(&mut buf)
