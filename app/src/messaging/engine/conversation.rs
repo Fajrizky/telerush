@@ -109,6 +109,7 @@ pub(super) struct Entry {
 impl Entry {
     pub(super) fn new(v: &Value) -> Self {
         let state = kind(&v["sending_state"]);
+        let retry_after = number(&v["sending_state"]["retry_after"]);
         let reply_to_id = match number(&v["reply_to"]["message_id"]) {
             0 => number(&v["reply_to_message_id"]),
             id => id,
@@ -129,6 +130,9 @@ impl Entry {
                 outgoing: v["is_outgoing"] == true,
                 pending: state == "messageSendingStatePending",
                 failed: state == "messageSendingStateFailed",
+                retry_allowed: state == "messageSendingStateFailed"
+                    && v["sending_state"]["can_retry"] == true
+                    && retry_after <= 0,
                 text: text(&v["content"]).into(),
                 entities: parse_entities(&v["content"]),
                 reactions: parse_reactions(&v["interaction_info"]),

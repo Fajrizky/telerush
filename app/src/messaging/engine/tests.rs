@@ -157,6 +157,11 @@ fn read_typing_and_send_require_explicit_valid_targets() {
     let read = take(&mut e, "viewMessages");
     assert_eq!(read["message_ids"], json!([4]));
     assert_eq!(read["force_read"], false);
+    e.request(Request::Read {
+        chat: 1,
+        ids: vec![4],
+    });
+    assert!(e.take_requests().is_empty());
     e.request(Request::Typing(1));
     e.request(Request::Typing(1));
     assert_eq!(e.take_requests().len(), 1);
@@ -379,6 +384,58 @@ fn edit_and_delete_require_outgoing_settled_message_in_active_chat() {
     assert_eq!(del_req["chat_id"], 1);
     assert_eq!(del_req["message_ids"], json!([5]));
     assert_eq!(del_req["revoke"], true);
+}
+
+#[test]
+fn resend_requires_retryable_failed_message_and_resends_original_id() {
+    let (mut e, req) = opened();
+    let mut failed = message(1, 55);
+    failed["is_outgoing"] = json!(true);
+    failed["sending_state"] = json!({
+        "@type":"messageSendingStateFailed","can_retry":true,"retry_after":0
+    });
+    page(&mut e, &req, vec![failed]);
+    e.request(Request::Resend {
+        chat: 1,
+        message: 55,
+    });
+    let resend = take(&mut e, "resendMessages");
+    assert_eq!(resend["chat_id"], 1);
+    assert_eq!(resend["message_ids"], json!([55]));
+    assert!(resend["quote"].is_null());
+    assert_eq!(resend["paid_message_star_count"], 0);
+
+    let mut waiting = message(1, 57);
+    waiting["is_outgoing"] = json!(true);
+    waiting["sending_state"] = json!({
+        "@type":"messageSendingStateFailed","can_retry":true,"retry_after":60
+    });
+    e.update(&json!({"@type":"updateNewMessage","message":waiting}));
+    assert!(
+        !e.messages
+            .get(&57)
+            .expect("waiting failed message")
+            .row
+            .retry_allowed
+    );
+    e.request(Request::Resend {
+        chat: 1,
+        message: 57,
+    });
+    assert!(e.take_requests().is_empty());
+
+    let mut blocked = message(1, 56);
+    blocked["is_outgoing"] = json!(true);
+    blocked["sending_state"] = json!({
+        "@type":"messageSendingStateFailed","can_retry":false,"retry_after":0
+    });
+    e.update(&json!({"@type":"updateNewMessage","message":blocked}));
+    e.request(Request::Resend {
+        chat: 1,
+        message: 56,
+    });
+    assert!(e.take_requests().is_empty());
+    assert_eq!(e.notice, Some("This message can’t be retried yet."));
 }
 
 #[test]

@@ -55,6 +55,8 @@ pub(crate) struct Engine {
     pubchat_req: Option<String>,
     contact_results: Vec<ContactHit>,
     messages: BTreeMap<i64, Entry>,
+    read_seen: HashMap<i64, VecDeque<i64>>,
+    read_seen_chats: VecDeque<i64>,
     history: Option<History>,
     older: bool,
     detached: bool,

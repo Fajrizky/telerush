@@ -84,6 +84,10 @@ pub enum Request {
         chat: i64,
         message: i64,
     },
+    Resend {
+        chat: i64,
+        message: i64,
+    },
     Forward {
         from_chat: i64,
         message_id: i64,
@@ -334,6 +338,7 @@ pub struct Message {
     pub outgoing: bool,
     pub pending: bool,
     pub failed: bool,
+    pub retry_allowed: bool,
     pub attachment: Option<Attachment>,
 }
 
