@@ -42,6 +42,8 @@ pub(crate) struct Engine {
     viewing_all_messages: bool,
     topics: BTreeMap<i64, ForumTopic>,
     topics_loading: Option<String>,
+    topics_query: String,
+    create_topic_req: Option<String>,
     more_topics: bool,
     topics_offset: (i64, i64, i64),
     pinned_message: Option<PinnedMessage>,

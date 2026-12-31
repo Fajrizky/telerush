@@ -14,8 +14,10 @@
 
 ## Account testing
 
-Only Rune's opt-in `--login` mode may connect to Telegram. Keep the live
-inbox separate from synthetic chats. Verify session restoration, paging,
-delivery, file transfers, notification permissions and logout on a trusted
-device. Synthetic tests cannot establish server delivery or banner display.
-Public distribution remains out of scope.
+Only Rune's live path (default launch or `--login`) may connect to Telegram;
+pass `--demo` for the offline synthetic sandbox. Keep the live inbox separate
+from synthetic chats. Verify session restoration, paging, delivery, file
+transfers, notification permissions and logout on a trusted device. Synthetic
+tests cannot establish server delivery or banner display. Experimental alpha
+prereleases are published on GitHub Releases for macOS, Linux, and Windows,
+while production signing/notarization and general distribution remain gated.

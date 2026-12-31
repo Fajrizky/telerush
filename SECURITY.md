@@ -39,9 +39,10 @@ Do not include API values in bug reports, screenshots or terminal commands.
 ## Local session data
 
 The Rune login worker uses `~/Library/Application Support/TeleRush/` for
-the TDLib database (`db/`) and local files (`files/`). Treat the entire
-directory as private, including downloaded files. The database key does
-not protect every file in this directory.
+the encrypted TDLib database (`db/`, caching chat info, messages, and file
+metadata) and local files (`files/`). Treat the entire directory as private,
+including downloaded files. The database key encrypts `db/` but does not
+protect every file in this directory.
 
 The app stores its generated database key in
 `~/Library/Application Support/TeleRush/database.key` with `0o600` permissions

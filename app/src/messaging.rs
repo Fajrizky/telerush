@@ -28,6 +28,25 @@ pub enum Request {
     CloseTopic(i64),
     OpenAllMessages(i64),
     MoreTopics(i64),
+    RefreshTopics(i64),
+    SearchTopics {
+        chat: i64,
+        query: String,
+    },
+    CreateTopic {
+        chat: i64,
+        name: String,
+    },
+    ToggleTopicPinned {
+        chat: i64,
+        thread_id: i64,
+        pinned: bool,
+    },
+    ToggleTopicClosed {
+        chat: i64,
+        thread_id: i64,
+        closed: bool,
+    },
     SetPinned {
         chat: i64,
         pinned: bool,
@@ -141,6 +160,7 @@ pub struct ForumTopic {
     pub is_general: bool,
     pub preview: Arc<str>,
     pub last_date: i64,
+    pub last_message_id: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -233,6 +253,7 @@ pub struct Chat {
     pub can_send: bool,
     pub can_photo: bool,
     pub can_document: bool,
+    pub can_create_topics: bool,
     pub typing: bool,
     pub status: Arc<str>,
     pub online: bool,
@@ -300,6 +321,7 @@ pub enum RichMedia {
 #[derive(Default, Clone)]
 pub struct Message {
     pub id: i64,
+    pub topic_id: Option<i64>,
     pub sender: Arc<str>,
     pub text: Arc<str>,
     pub entities: Vec<TextEntity>,
@@ -324,6 +346,7 @@ pub struct Attachment {
     pub file_id: i32,
     pub size: u64,
     pub status: Transfer,
+    pub progress: Option<u8>,
     pub saved_path: Option<PathBuf>,
     pub local_path: Option<PathBuf>,
 }
@@ -337,6 +360,7 @@ pub enum Transfer {
 }
 
 pub enum Preview {
+    Loading,
     Text {
         content: String,
         truncated: bool,

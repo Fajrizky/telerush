@@ -12,7 +12,9 @@ use std::{
     },
 };
 use telerush_rune::diagnostics::Diagnostics;
-use telerush_rune::messaging::{Attachment, Chat, Message, Preview, ReplyInfo, Snapshot};
+use telerush_rune::messaging::{
+    Attachment, Chat, ForumTopic, Message, Preview, ReplyInfo, Snapshot,
+};
 
 #[derive(Default)]
 pub(in crate::login) struct Inbox {
@@ -56,6 +58,9 @@ pub(in crate::login) struct Inbox {
     pub(super) drafts: HashMap<i64, TextEdit>,
     pub(super) topic_drafts: HashMap<(i64, i64), TextEdit>,
     pub(super) last_topic: Option<i64>,
+    pub(super) topic_search: TextEdit,
+    pub(super) new_topic_open: bool,
+    pub(super) new_topic_name: TextEdit,
     pub(super) draft: TextEdit,
     pub(super) choosing: Option<Arc<()>>,
     pub(super) file: Option<FileChoice>,
@@ -67,6 +72,7 @@ pub(in crate::login) struct Inbox {
 impl Drop for Inbox {
     fn drop(&mut self) {
         self.stop_diagnostics_poller();
+        self.clear_file();
     }
 }
 
@@ -75,6 +81,17 @@ impl Inbox {
         if let Some(stop) = self.diagnostics_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn clear_file(&mut self) {
+        if let Some(old) = self.file.take() {
+            old.cleanup_temp();
+        }
+    }
+
+    pub(super) fn set_file(&mut self, choice: Option<FileChoice>) {
+        self.clear_file();
+        self.file = choice;
     }
 }
 
@@ -178,6 +195,7 @@ pub(super) fn messages_version(messages: &[Message]) -> u64 {
     messages.len().hash(&mut h);
     for m in messages {
         m.id.hash(&mut h);
+        m.topic_id.hash(&mut h);
         m.sender.as_ref().hash(&mut h);
         m.outgoing.hash(&mut h);
         m.text.as_ref().hash(&mut h);
@@ -352,6 +370,19 @@ impl Inbox {
         (unread, pinned, drafts, muted)
     }
 
+    pub(super) fn filtered_topics(&self) -> Vec<&ForumTopic> {
+        let query = self.topic_search.text.trim().to_lowercase();
+        self.snapshot
+            .topics
+            .iter()
+            .filter(|t| {
+                query.is_empty()
+                    || plain_name(&t.name).to_lowercase().contains(&query)
+                    || plain_name(&t.preview).to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
     pub(super) fn find_matches(&self, chat: i64) -> Vec<i64> {
         if self.active(chat).is_none() {
             return Vec::new();
@@ -392,14 +423,21 @@ impl Inbox {
             && let Some(id) = self.selected
             && let Some(c) = self.active(id)
         {
-            tx.focus(
-                if c.can_send {
-                    field_key(id)
-                } else {
-                    timeline_key(id)
-                },
-                true,
-            );
+            if c.is_forum
+                && self.snapshot.active_topic.is_none()
+                && !self.snapshot.viewing_all_messages
+            {
+                tx.focus_when_shown("topic-search", true);
+            } else {
+                tx.focus(
+                    if c.can_send {
+                        field_key(id)
+                    } else {
+                        timeline_key(id)
+                    },
+                    true,
+                );
+            }
             self.focus_message = false;
         } else if first
             && self.selected.is_none()

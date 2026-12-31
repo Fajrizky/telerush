@@ -182,40 +182,43 @@ impl Login {
             self.dismiss(tx);
             return true;
         }
-        if matches!(self.step, Step::Ready(_)) && key.mods.cmd && !key.mods.ctrl && !key.mods.alt {
-            if let Key::Text(text) = &key.key {
-                if text.eq_ignore_ascii_case("k") {
-                    self.shortcut_search(tx);
-                    return true;
-                }
-                if text.eq_ignore_ascii_case("f") {
-                    self.shortcut_find(tx);
-                    return true;
-                }
-                if text == "," {
-                    self.shortcut_settings(tx);
-                    return true;
-                }
-                if key.mods.shift && text.eq_ignore_ascii_case("d") {
-                    self.toggle_diagnostics(tx);
-                    return true;
-                }
-                if key.mods.shift && text.eq_ignore_ascii_case("v") {
-                    self.shortcut_paste_image(tx);
-                    return true;
-                }
-                if let Some(idx) = match text.as_str() {
-                    "1" => Some(0),
-                    "2" => Some(1),
-                    "3" => Some(2),
-                    "4" => Some(3),
-                    "5" => Some(4),
-                    "6" => Some(5),
-                    _ => None,
-                } {
-                    self.shortcut_folder(idx, tx);
-                    return true;
-                }
+        if matches!(self.step, Step::Ready(_))
+            && key.mods.cmd
+            && !key.mods.ctrl
+            && !key.mods.alt
+            && let Key::Text(text) = &key.key
+        {
+            if text.eq_ignore_ascii_case("k") {
+                self.shortcut_search(tx);
+                return true;
+            }
+            if text.eq_ignore_ascii_case("f") {
+                self.shortcut_find(tx);
+                return true;
+            }
+            if text == "," {
+                self.shortcut_settings(tx);
+                return true;
+            }
+            if key.mods.shift && text.eq_ignore_ascii_case("d") {
+                self.toggle_diagnostics(tx);
+                return true;
+            }
+            if key.mods.shift && text.eq_ignore_ascii_case("v") {
+                self.shortcut_paste_image(tx);
+                return true;
+            }
+            if let Some(idx) = match text.as_str() {
+                "1" => Some(0),
+                "2" => Some(1),
+                "3" => Some(2),
+                "4" => Some(3),
+                "5" => Some(4),
+                "6" => Some(5),
+                _ => None,
+            } {
+                self.shortcut_folder(idx, tx);
+                return true;
             }
         }
         if matches!(self.step, Step::Ready(_)) && key.mods.alt && !key.mods.cmd && !key.mods.ctrl {

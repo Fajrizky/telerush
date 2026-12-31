@@ -1,4 +1,5 @@
 use super::*;
+use crate::messaging::Transfer;
 
 fn chat(id: i64, order: i64) -> Value {
     json!({"@type":"updateNewChat","chat":{
@@ -44,9 +45,9 @@ fn early_chats_main_order_filters_and_pagination() {
     for id in [1, 2, 1, 3] {
         e.update(&chat(id, if id == 3 { big - 1 } else { big }));
     }
-    for ty in [json!({"@type":"chatTypeSecret"})] {
+    {
         let mut unsupported = chat(4, big);
-        unsupported["chat"]["type"] = ty;
+        unsupported["chat"]["type"] = json!({"@type":"chatTypeSecret"});
         e.update(&unsupported);
     }
     e.update(&chat(5, 0));
@@ -227,6 +228,32 @@ fn edits_do_not_unlock_restricted_media() {
 }
 
 #[test]
+fn download_update_propagates_valid_progress_without_completing() {
+    let (mut e, hist) = opened();
+    let mut raw = message(1, 44);
+    raw["can_be_saved"] = json!(true);
+    raw["content"] = json!({"@type":"messageDocument","document":{"document":{
+        "id":7,"size":100,"file_name":"sample.txt",
+        "local":{"can_be_downloaded":true}
+    }}});
+    page(&mut e, &hist, vec![raw]);
+    e.request(Request::Download {
+        chat: 1,
+        message: 44,
+    });
+    assert!(matches!(
+        e.messages[&44].row.attachment.as_ref().unwrap().status,
+        Transfer::Downloading
+    ));
+    e.update(&json!({"@type":"updateFile","file":{
+        "id":7,"size":100,"local":{"downloaded_size":25}
+    }}));
+    let attachment = e.messages[&44].row.attachment.as_ref().unwrap();
+    assert!(matches!(attachment.status, Transfer::Downloading));
+    assert_eq!(attachment.progress, Some(25));
+}
+
+#[test]
 fn notification_option_is_explicit_and_fails_closed() {
     let (mut e, _) = opened();
     assert!(!e.notifications);
@@ -402,59 +429,63 @@ fn forum_topics_load_filter_messages_and_send_with_thread_id() {
     e.update(&json!({"@type":"updateNewChat","chat":{
         "id":77,"title":"Rust Community",
         "type":{"@type":"chatTypeSupergroup","supergroup_id":42,"is_channel":false},
-        "permissions":{"can_send_basic_messages":true},
+        "permissions":{"can_send_basic_messages":true,"can_create_topics":true},
         "positions":[{"list":{"@type":"chatListMain"},"order":"200"}]
     }}));
     e.request(Request::Open(77));
     let topics_req = take(&mut e, "getForumTopics");
     assert_eq!(topics_req["chat_id"], 77);
+    assert_eq!(topics_req["offset_forum_topic_id"], 0);
     e.update(&json!({
         "@type":"forumTopics",
         "@extra":topics_req["@extra"],
         "topics":[
             {
-                "info":{"message_thread_id":10,"name":"General","is_general":true,"is_closed":false},
+                "info":{"chat_id":77,"forum_topic_id":10,"name":"General","is_general":true,"is_closed":false},
                 "unread_count":3,"is_pinned":true,
                 "last_message":{"id":5,"date":200,"content":{"@type":"messageText","text":{"text":"Hi"}}}
             },
             {
-                "info":{"message_thread_id":20,"name":"Closed Topic","is_general":false,"is_closed":true},
+                "info":{"chat_id":77,"forum_topic_id":20,"name":"Closed Topic","is_general":false,"is_closed":true},
                 "unread_count":0,"is_pinned":false,
                 "last_message":{"id":6,"date":100,"content":{"@type":"messageText","text":{"text":"Locked"}}}
             }
         ],
-        "next_offset_date":0,"next_offset_message_id":0,"next_offset_message_thread_id":0
+        "next_offset_date":0,"next_offset_message_id":0,"next_offset_forum_topic_id":0
     }));
     e.published = None;
     let s = e.snapshot().unwrap();
     assert_eq!(s.chats[0].kind, ChatKind::Forum);
     assert_eq!(s.chats[0].member_count, 88);
     assert!(s.chats[0].is_forum);
+    assert!(s.chats[0].can_create_topics);
     assert_eq!(s.topics.len(), 2);
     assert_eq!(s.topics[0].thread_id, 10);
+    assert_eq!(s.topics[0].last_message_id, 5);
 
-    // Opening topic 10 loads thread history.
+    // Opening topic 10 loads forum topic history using TDLib 1.8.72 getForumTopicHistory.
     e.request(Request::OpenTopic {
         chat: 77,
         thread_id: 10,
     });
-    let hist = take(&mut e, "getMessageThreadHistory");
-    assert_eq!(hist["message_thread_id"], 10);
+    let hist = take(&mut e, "getForumTopicHistory");
+    assert_eq!(hist["forum_topic_id"], 10);
     page(
         &mut e,
         &hist,
         vec![
-            json!({"@type":"message","chat_id":77,"id":1,"message_thread_id":10,"is_outgoing":false,
+            json!({"@type":"message","chat_id":77,"id":1,"topic_id":{"@type":"messageTopicForum","forum_topic_id":10},"is_outgoing":false,
                 "sender_id":{"@type":"messageSenderUser","user_id":10},
                 "content":{"@type":"messageText","text":{"text":"Topic 10"}}}),
-            json!({"@type":"message","chat_id":77,"id":2,"message_thread_id":20,"is_outgoing":false,
+            json!({"@type":"message","chat_id":77,"id":2,"topic_id":{"@type":"messageTopicForum","forum_topic_id":20},"is_outgoing":false,
                 "sender_id":{"@type":"messageSenderUser","user_id":10},
                 "content":{"@type":"messageText","text":{"text":"Topic 20 leak"}}}),
         ],
     );
-    // Live update from topic 20 must not leak into topic 10.
+    // Live update from topic 20 must not leak into topic 10, but should update topic 20 preview & unread.
     e.update(&json!({"@type":"updateNewMessage","message":{
-        "@type":"message","chat_id":77,"id":3,"message_thread_id":20,"is_outgoing":false,
+        "@type":"message","chat_id":77,"id":7,"date":250,
+        "topic_id":{"@type":"messageTopicForum","forum_topic_id":20},"is_outgoing":false,
         "sender_id":{"@type":"messageSenderUser","user_id":10},
         "content":{"@type":"messageText","text":{"text":"Should not leak"}}
     }}));
@@ -463,21 +494,40 @@ fn forum_topics_load_filter_messages_and_send_with_thread_id() {
     assert_eq!(s2.active_topic, Some(10));
     assert_eq!(s2.messages.len(), 1);
     assert_eq!(s2.messages[0].text.as_ref(), "Topic 10");
+    assert_eq!(s2.messages[0].topic_id, Some(10));
+    let topic20 = s2.topics.iter().find(|t| t.thread_id == 20).unwrap();
+    assert_eq!(topic20.preview.as_ref(), "Should not leak");
+    assert_eq!(topic20.unread, 1);
 
-    // Sending inside topic 10 carries message_thread_id: 10.
+    // Sending inside topic 10 carries topic_id: messageTopicForum.
     e.request(Request::Send {
         chat: 77,
         text: "Reply in topic".into(),
     });
     let send_req = take(&mut e, "sendMessage");
-    assert_eq!(send_req["message_thread_id"], 10);
+    assert_eq!(send_req["topic_id"]["@type"], "messageTopicForum");
+    assert_eq!(send_req["topic_id"]["forum_topic_id"], 10);
+
+    // Typing and Read inside topic 10 use TDLib 1.8.72 topic_id and forum history source.
+    e.request(Request::Typing(77));
+    let typing_req = take(&mut e, "sendChatAction");
+    assert_eq!(typing_req["topic_id"]["forum_topic_id"], 10);
+    e.request(Request::Read {
+        chat: 77,
+        ids: vec![1],
+    });
+    let read_req = take(&mut e, "viewMessages");
+    assert_eq!(
+        read_req["source"]["@type"],
+        "messageSourceForumTopicHistory"
+    );
 
     // Closed topic blocks send.
     e.request(Request::OpenTopic {
         chat: 77,
         thread_id: 20,
     });
-    let _ = take(&mut e, "getMessageThreadHistory");
+    let _ = take(&mut e, "getForumTopicHistory");
     e.request(Request::Send {
         chat: 77,
         text: "Should fail".into(),
@@ -491,6 +541,126 @@ fn forum_topics_load_filter_messages_and_send_with_thread_id() {
     let s3 = e.snapshot().unwrap();
     assert_eq!(s3.active_topic, None);
     assert!(s3.messages.is_empty());
+}
+
+#[test]
+fn forum_topic_updates_search_create_pin_close_and_view_as_topics_guard() {
+    let mut e = Engine::default();
+    // Private chat (Saved Messages) must never become a forum on updateChatViewAsTopics.
+    e.update(&json!({"@type":"updateNewChat","chat":{
+        "id":1,"title":"Saved Messages",
+        "type":{"@type":"chatTypePrivate","user_id":1},
+        "positions":[{"list":{"@type":"chatListMain"},"order":"100"}]
+    }}));
+    e.update(&json!({"@type":"updateChatViewAsTopics","chat_id":1,"view_as_topics":true}));
+
+    // Forum supergroup stays a forum even if view_as_topics toggles false.
+    e.update(&json!({"@type":"updateSupergroup","supergroup":{
+        "id":55,"is_channel":false,"is_forum":true,"member_count":20
+    }}));
+    e.update(&json!({"@type":"updateNewChat","chat":{
+        "id":88,"title":"Dev Forum",
+        "type":{"@type":"chatTypeSupergroup","supergroup_id":55,"is_channel":false},
+        "permissions":{"can_send_basic_messages":true,"can_create_topics":true},
+        "positions":[{"list":{"@type":"chatListMain"},"order":"200"}]
+    }}));
+    e.update(&json!({"@type":"updateChatViewAsTopics","chat_id":88,"view_as_topics":false}));
+    e.published = None;
+    let s0 = e.snapshot().unwrap();
+    let saved = s0.chats.iter().find(|c| c.id == 1).unwrap();
+    assert_eq!(saved.kind, ChatKind::Private);
+    assert!(!saved.is_forum);
+    let forum = s0.chats.iter().find(|c| c.id == 88).unwrap();
+    assert_eq!(forum.kind, ChatKind::Forum);
+    assert!(forum.is_forum);
+
+    // JumpToMessage in a forum opens viewing_all_messages so the message is visible.
+    e.request(Request::JumpToMessage {
+        chat: 88,
+        message_id: 500,
+    });
+    let _ = take(&mut e, "getChatHistory");
+    e.published = None;
+    let sj = e.snapshot().unwrap();
+    assert!(sj.viewing_all_messages);
+
+    // Returning to topics triggers load_topics when topics list is empty.
+    e.request(Request::CloseTopic(88));
+    let req = take(&mut e, "getForumTopics");
+    e.update(&json!({
+        "@type":"forumTopics","@extra":req["@extra"],
+        "topics":[{
+            "info":{"chat_id":88,"forum_topic_id":11,"name":"Announcements","is_general":false,"is_closed":false},
+            "unread_count":4,"is_pinned":false,
+            "last_message":{"id":99,"date":300,"content":{"@type":"messageForumTopicCreated","name":"Announcements"}}
+        }],
+        "next_offset_date":0,"next_offset_message_id":0,"next_offset_forum_topic_id":0
+    }));
+
+    // updateForumTopicInfo (with chat_id inside info) and updateForumTopic (with last_read_inbox_message_id).
+    e.update(&json!({
+        "@type":"updateForumTopicInfo",
+        "info":{"chat_id":88,"forum_topic_id":11,"name":"Release Notes","is_general":false,"is_closed":false}
+    }));
+    e.update(&json!({
+        "@type":"updateForumTopic",
+        "chat_id":88,"forum_topic_id":11,"is_pinned":true,"last_read_inbox_message_id":99
+    }));
+    e.published = None;
+    let s1 = e.snapshot().unwrap();
+    assert_eq!(s1.topics[0].name.as_ref(), "Release Notes");
+    assert_eq!(s1.topics[0].preview.as_ref(), "Topic created");
+    assert!(s1.topics[0].pinned);
+    assert_eq!(s1.topics[0].unread, 0);
+
+    // SearchTopics sends query in getForumTopics.
+    e.request(Request::SearchTopics {
+        chat: 88,
+        query: "bug".into(),
+    });
+    let sreq = take(&mut e, "getForumTopics");
+    assert_eq!(sreq["query"], "bug");
+
+    // CreateTopic sends createForumTopic and opens the newly created topic.
+    e.request(Request::CreateTopic {
+        chat: 88,
+        name: "Bug Reports".into(),
+    });
+    let creq = take(&mut e, "createForumTopic");
+    assert_eq!(creq["name"], "Bug Reports");
+    e.update(&json!({
+        "@type":"forumTopicInfo","@extra":creq["@extra"],
+        "chat_id":88,"forum_topic_id":33,"name":"Bug Reports","is_general":false,"is_closed":false
+    }));
+    let hist = take(&mut e, "getForumTopicHistory");
+    assert_eq!(hist["forum_topic_id"], 33);
+    e.published = None;
+    let s2 = e.snapshot().unwrap();
+    assert_eq!(s2.active_topic, Some(33));
+    assert!(
+        s2.topics
+            .iter()
+            .any(|t| t.thread_id == 33 && t.name.as_ref() == "Bug Reports")
+    );
+
+    // Pin & close topic requests send TDLib 1.8.72 forum_topic_id.
+    e.request(Request::ToggleTopicPinned {
+        chat: 88,
+        thread_id: 33,
+        pinned: true,
+    });
+    let preq = take(&mut e, "toggleForumTopicIsPinned");
+    assert_eq!(preq["forum_topic_id"], 33);
+    assert_eq!(preq["is_pinned"], true);
+
+    e.request(Request::ToggleTopicClosed {
+        chat: 88,
+        thread_id: 33,
+        closed: true,
+    });
+    let clreq = take(&mut e, "toggleForumTopicIsClosed");
+    assert_eq!(clreq["forum_topic_id"], 33);
+    assert_eq!(clreq["is_closed"], true);
 }
 
 #[test]

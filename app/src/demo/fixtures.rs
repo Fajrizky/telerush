@@ -188,9 +188,7 @@ pub(in crate::demo) fn procedural_wireframe_pixels(dark: bool) -> Pixels {
             let composer = x > 90 && y == h - 34;
             let bubble_l = (108..210).contains(&x) && (54..80).contains(&y);
             let bubble_r = (176..300).contains(&x) && (94..122).contains(&y);
-            let px = if border {
-                muted
-            } else if sidebar || header || composer {
+            let px = if border || sidebar || header || composer {
                 muted
             } else if bubble_r {
                 line

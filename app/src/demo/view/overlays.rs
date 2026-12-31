@@ -68,70 +68,8 @@ impl Style {
 
     pub(super) fn diagnostics_view(self, s: &State, pane_width: f32) -> El {
         let diag = &s.diagnostics;
-        let latest = diag.latest();
         let sys = diag.sys();
-        let cpu_values: Vec<f32> = diag.samples().iter().map(|sm| sm.cpu_pct).collect();
-        let has_footprint = latest.and_then(|l| l.footprint_bytes).is_some();
-        let mem_values: Vec<f32> = diag
-            .samples()
-            .iter()
-            .filter_map(|sm| {
-                if has_footprint {
-                    sm.footprint_bytes.map(|b| b as f32 / (1024.0 * 1024.0))
-                } else {
-                    Some(sm.rss_kib as f32 / 1024.0)
-                }
-            })
-            .collect();
-        let cpu_text = latest.map_or_else(
-            || "Not sampled".to_owned(),
-            |l| format!("{:.1}%", l.cpu_pct),
-        );
-        let rss_bytes = latest.map_or(0, |l| l.rss_kib.saturating_mul(1024));
-        let peak_rss_bytes = diag.peak_rss_kib().saturating_mul(1024);
-        let rss_text = if latest.is_some() {
-            diagnostics::format_bytes_short(rss_bytes)
-        } else {
-            "Not sampled".to_owned()
-        };
-        let fp_text = latest
-            .and_then(|l| l.footprint_bytes)
-            .map_or_else(|| "Unavailable".to_owned(), diagnostics::format_bytes_short);
-        let peak_fp_text = diag
-            .peak_footprint_bytes()
-            .map_or_else(|| "Unavailable".to_owned(), diagnostics::format_bytes_short);
-        let mem_card_title = if has_footprint {
-            "Memory (footprint)"
-        } else {
-            "Memory (RSS)"
-        };
-        let mem_primary_text = if has_footprint {
-            fp_text.clone()
-        } else {
-            rss_text.clone()
-        };
-        let mem_subtitle = if has_footprint {
-            format!("Peak {peak_fp_text} · RSS {rss_text}")
-        } else {
-            format!(
-                "Footprint unavailable · Peak RSS {}",
-                diagnostics::format_bytes_short(peak_rss_bytes)
-            )
-        };
-        let total_ram_text = sys
-            .total_ram_bytes
-            .map_or_else(|| "Unavailable".to_owned(), diagnostics::format_bytes_short);
-        let mem_max_hint = sys
-            .total_ram_bytes
-            .map(|b| (b / (1024 * 1024)).max(1) as f32)
-            .unwrap_or_else(|| {
-                let peak = if has_footprint {
-                    diag.peak_footprint_bytes().unwrap_or(0) as f32 / (1024.0 * 1024.0)
-                } else {
-                    diag.peak_rss_kib() as f32 / 1024.0
-                };
-                peak.max(64.0)
-            });
+        let sum = diag.summary("Not sampled");
         let two_col = pane_width >= 560.0;
         let spark_fill = Color::srgb(self.teal).alpha(0.16);
         let spark_stroke = Color::srgb(self.teal);
@@ -149,14 +87,14 @@ impl Style {
                     .center_y()
                     .justify_between()
                     .child(self.name_text("CPU", self.ink))
-                    .child(self.tabular_meta_text(cpu_text.clone(), self.teal)),
+                    .child(self.tabular_meta_text(sum.cpu_text.clone(), self.teal)),
             )
             .child(self.small_meta_text(
                 format!("{} cores · PID {}", sys.cores, diag.pid()),
                 self.muted,
             ))
             .child(diagnostics::sparkline(
-                &cpu_values,
+                &sum.cpu_values,
                 100.0,
                 spark_stroke,
                 spark_fill,
@@ -175,16 +113,13 @@ impl Style {
                     .w_full()
                     .center_y()
                     .justify_between()
-                    .child(self.name_text(mem_card_title, self.ink))
-                    .child(self.tabular_meta_text(
-                        format!("{mem_primary_text} / {total_ram_text}"),
-                        self.teal,
-                    )),
+                    .child(self.name_text(sum.mem_card_title, self.ink))
+                    .child(self.tabular_meta_text(sum.mem_card_value.clone(), self.teal)),
             )
-            .child(self.small_meta_text(mem_subtitle, self.muted))
+            .child(self.small_meta_text(sum.mem_card_subtitle.clone(), self.muted))
             .child(diagnostics::sparkline(
-                &mem_values,
-                mem_max_hint,
+                &sum.mem_values,
+                sum.mem_max_hint,
                 spark_stroke,
                 spark_fill,
                 56.0,
@@ -228,7 +163,7 @@ impl Style {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            self.small_meta_text(format!("up {}", diag.uptime_text()), self.muted)
+                            self.small_meta_text(diag.uptime_text(), self.muted)
                                 .key("diagnostics-uptime"),
                         )
                         .child(
@@ -367,21 +302,18 @@ impl Style {
             .border(1.0, Color::srgb(self.divider))
             .child(self.diagnostics_row("Process", "TeleRush Rune (Demo)".to_owned()))
             .child(self.h_divider())
-            .child(self.diagnostics_row("CPU", cpu_text))
+            .child(self.diagnostics_row("CPU", sum.cpu_text))
             .child(self.h_divider())
-            .child(self.diagnostics_row("Physical footprint", fp_text))
+            .child(self.diagnostics_row("Physical footprint", sum.footprint_text))
             .child(self.h_divider())
-            .child(self.diagnostics_row("Peak footprint", peak_fp_text))
+            .child(self.diagnostics_row("Peak footprint", sum.peak_footprint_text))
             .child(self.h_divider())
             .child(self.diagnostics_row(
                 "Resident (RSS)",
-                format!(
-                    "{rss_text} (peak {})",
-                    diagnostics::format_bytes_short(peak_rss_bytes)
-                ),
+                format!("{} (peak {})", sum.rss_text, sum.peak_rss_text),
             ))
             .child(self.h_divider())
-            .child(self.diagnostics_row("Physical memory", total_ram_text))
+            .child(self.diagnostics_row("Physical memory", sum.total_ram_text))
             .child(self.h_divider())
             .child(self.diagnostics_row("Samples", diag.sample_count().to_string()))
             .child(self.h_divider())

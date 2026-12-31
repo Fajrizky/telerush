@@ -5,10 +5,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW_ANY: i32 = 0x20000000;
-#[cfg(all(unix, not(target_os = "macos")))]
-const O_NOFOLLOW_ANY: i32 = 0x20000;
+#[cfg(unix)]
+use crate::fs_flags::O_NOFOLLOW_ANY;
 #[cfg(target_os = "macos")]
 const SETTINGS_REL: &str = "Library/Application Support/TeleRush/settings.json";
 #[cfg(target_os = "linux")]

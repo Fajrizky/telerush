@@ -18,11 +18,12 @@ the task calls for parity across implementations.
 
 - Work offline by default. Ask before downloading dependencies or changing lockfiles.
   If a cached dependency is missing, report its name and the blocked command.
-- Keep demo messages local. Only the Rune `--login` path may start a TDLib
-  session after the user chooses to connect. Only the running app may access
-  its own Keychain items. Agents and tests must use synthetic inputs and
-  must never read real credentials, connect an account, import exports or
-  add telemetry. Follow [SECURITY.md](SECURITY.md) for private reports.
+- Keep demo messages local. Only Rune's live path (default launch or `--login`)
+  may start a TDLib session; use `--demo` for the offline sandbox. Only the
+  running app may access its own Keychain items. Agents and tests must use
+  synthetic inputs and must never read real credentials, connect an account,
+  import exports or add telemetry. Follow [SECURITY.md](SECURITY.md) for private
+  reports.
 - Keep native library paths local and fixed. Treat caches as trusted only on the
   machine that built them. Review any changes to FFI, input validation or storage.
 - Edit sources, never generated files under `target/` or `.cache/`. Preserve local

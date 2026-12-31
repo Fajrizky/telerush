@@ -141,20 +141,14 @@ pub(super) fn attachment(content: &Value) -> Option<Attachment> {
         } else {
             Transfer::Unavailable
         },
+        progress: None,
         saved_path: None,
         local_path,
     })
 }
 
-// Darwin <sys/fcntl.h>: reject links in *every* path component at open time.
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW_ANY: i32 = 0x20000000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x00000004;
-#[cfg(all(unix, not(target_os = "macos")))]
-const O_NOFOLLOW_ANY: i32 = 0x20000;
-#[cfg(all(unix, not(target_os = "macos")))]
-const O_NONBLOCK: i32 = 0x00000800;
+#[cfg(unix)]
+use crate::fs_flags::{O_NOFOLLOW_ANY, O_NONBLOCK};
 
 fn regular(path: &Path) -> Option<(File, u64)> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
@@ -286,6 +280,14 @@ pub(super) struct Transfers {
     pending: HashSet<i32>,
 }
 
+pub(super) type TransferUpdate = (
+    i32,
+    Transfer,
+    Option<u8>,
+    Option<&'static str>,
+    Option<PathBuf>,
+);
+
 impl Transfers {
     pub(super) fn download(&mut self, a: &Attachment) -> Result<Value, &'static str> {
         if a.status != Transfer::Available
@@ -301,10 +303,7 @@ impl Transfers {
         }))
     }
 
-    pub(super) fn update(
-        &mut self,
-        v: &Value,
-    ) -> Option<(i32, Transfer, Option<&'static str>, Option<PathBuf>)> {
+    pub(super) fn update(&mut self, v: &Value) -> Option<TransferUpdate> {
         self.handle(v, |file| export(&std::env::home_dir()?, file))
     }
 
@@ -312,7 +311,7 @@ impl Transfers {
         &mut self,
         v: &Value,
         save: impl FnOnce(&Value) -> Option<PathBuf>,
-    ) -> Option<(i32, Transfer, Option<&'static str>, Option<PathBuf>)> {
+    ) -> Option<TransferUpdate> {
         let (id, file, reply) = match v["@type"].as_str()? {
             "updateFile" => (file_id(&v["file"])?, &v["file"], false),
             "file" | "error" => {
@@ -331,25 +330,39 @@ impl Transfers {
         let complete = file["local"]["is_downloading_completed"] == true;
         if !reply && !complete && size(file).is_none_or(|n| n <= LIMIT) {
             // The synchronous reply is definitive even if a stale update says inactive.
-            return Some((id, Transfer::Downloading, None, None));
+            let progress = file["local"]["downloaded_size"]
+                .as_u64()
+                .zip(size(file))
+                .filter(|(downloaded, total)| *total > 0 && *downloaded <= *total)
+                .map(|(downloaded, total)| {
+                    ((downloaded as u128 * 100) / total as u128).min(99) as u8
+                });
+            return Some((id, Transfer::Downloading, progress, None, None));
         }
         self.pending.remove(&id);
         if size(file).is_some_and(|n| n > LIMIT) {
             return Some((
                 id,
                 Transfer::Unavailable,
+                None,
                 Some("Attachment exceeds 20 MiB."),
                 None,
             ));
         }
         if complete && file["@type"] == "file" && file_id(file) == Some(id) {
             if let Some(dest) = save(file) {
-                Some((id, Transfer::Saved, Some("Saved to Downloads."), Some(dest)))
+                Some((
+                    id,
+                    Transfer::Saved,
+                    None,
+                    Some("Saved to Downloads."),
+                    Some(dest),
+                ))
             } else {
-                Some((id, Transfer::Available, Some(FAILED), None))
+                Some((id, Transfer::Available, None, Some(FAILED), None))
             }
         } else {
-            Some((id, Transfer::Available, Some(FAILED), None))
+            Some((id, Transfer::Available, None, Some(FAILED), None))
         }
     }
 }
@@ -649,6 +662,25 @@ mod tests {
             a.size = LIMIT + 1;
             assert!(transfers.download(&a).is_err());
         });
+    }
+
+    #[test]
+    fn download_progress_is_validated_and_capped_until_completion() {
+        let mut transfers = Transfers::default();
+        let a = attachment(&document()).unwrap();
+        transfers.download(&a).unwrap();
+        let update = |downloaded, total| {
+            json!({
+                "@type":"updateFile","file":{
+                    "id":7,"size":total,"local":{"downloaded_size":downloaded}
+                }
+            })
+        };
+        assert_eq!(transfers.update(&update(25, 100)).unwrap().2, Some(25));
+        assert_eq!(transfers.update(&update(500, 100)).unwrap().2, None);
+        assert_eq!(transfers.update(&update(10, 0)).unwrap().2, None);
+        assert_eq!(transfers.update(&update(-1, 100)).unwrap().2, None);
+        assert_eq!(transfers.update(&update(100, 100)).unwrap().2, Some(99));
     }
 
     #[test]
