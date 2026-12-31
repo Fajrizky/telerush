@@ -360,6 +360,7 @@ pub struct Attachment {
 pub enum Transfer {
     Available,
     Downloading,
+    Failed,
     Saved,
     Unavailable,
 }

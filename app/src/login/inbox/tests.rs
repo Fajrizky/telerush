@@ -1637,6 +1637,95 @@ fn info_panel_shared_files_and_drop_files() {
 }
 
 #[test]
+fn transfer_failed_saved_and_shared_file_retry_ui() {
+    for size in [(1000.0, 700.0), (480.0, 640.0)] {
+        let (mut rt, rx) = ready(false, size);
+        rt.click("chat-1");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Open(1)))
+        ));
+        rt.update(|s, tx| {
+            let snapshot = Snapshot {
+                active: Some(1),
+                chats: vec![Chat {
+                    id: 1,
+                    title: "Chat 1".into(),
+                    can_send: true,
+                    ..Chat::default()
+                }],
+                messages: vec![
+                    Message {
+                        id: 31,
+                        sender: "Sam".into(),
+                        attachment: Some(Attachment {
+                            label: "Document".into(),
+                            file_name: Some("failed.txt".into()),
+                            mime_type: Some("text/plain".into()),
+                            dimensions: None,
+                            file_id: 31,
+                            size: 42,
+                            status: Transfer::Failed,
+                            progress: None,
+                            saved_path: None,
+                            local_path: None,
+                        }),
+                        ..Message::default()
+                    },
+                    Message {
+                        id: 32,
+                        sender: "Sam".into(),
+                        attachment: Some(Attachment {
+                            label: "Document".into(),
+                            file_name: Some("saved.txt".into()),
+                            mime_type: Some("text/plain".into()),
+                            dimensions: None,
+                            file_id: 32,
+                            size: 42,
+                            status: Transfer::Saved,
+                            progress: None,
+                            saved_path: None,
+                            local_path: None,
+                        }),
+                        ..Message::default()
+                    },
+                ],
+                ..Snapshot::default()
+            };
+            s.receive_with_focus(Event::Inbox(Box::new(snapshot)), tx);
+        });
+        frame(&mut rt);
+
+        assert!(rt.find("transfer").is_some());
+        assert!(rt.find("retry-download").is_some());
+        rt.click("retry-download");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Download {
+                chat: 1,
+                message: 31
+            }))
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        assert!(rt.find("view-1-32").is_some());
+        rt.click("Info");
+        frame(&mut rt);
+        assert!(rt.find("info-panel").is_some());
+        assert!(rt.find("shared-file-retry").is_some());
+        rt.click("shared-file-retry");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Messaging(Request::Download {
+                chat: 1,
+                message: 31
+            }))
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+}
+
+#[test]
 fn diagnostics_panel_opens_refreshes_and_closes_on_escape() {
     for size in [(1000.0, 700.0), (480.0, 640.0)] {
         let (mut rt, _rx) = ready(false, size);

@@ -259,6 +259,68 @@ fn download_update_propagates_valid_progress_without_completing() {
 }
 
 #[test]
+fn failed_download_reply_clears_pending_and_allows_one_retry() {
+    let (mut e, hist) = opened();
+    let mut raw = message(1, 44);
+    raw["can_be_saved"] = json!(true);
+    raw["content"] = json!({"@type":"messageDocument","document":{"document":{
+        "id":7,"size":100,"local":{"can_be_downloaded":true}
+    }}});
+    page(&mut e, &hist, vec![raw]);
+    e.request(Request::Download {
+        chat: 1,
+        message: 44,
+    });
+    let first = take(&mut e, "downloadFile");
+    e.request(Request::Download {
+        chat: 1,
+        message: 44,
+    });
+    assert!(e.take_requests().is_empty());
+    assert!(matches!(
+        e.messages[&44].row.attachment.as_ref().unwrap().status,
+        Transfer::Downloading
+    ));
+
+    e.update(&json!({"@type":"error","@extra":first["@extra"],"code":500}));
+    assert!(matches!(
+        e.messages[&44].row.attachment.as_ref().unwrap().status,
+        Transfer::Failed
+    ));
+    e.request(Request::Download {
+        chat: 1,
+        message: 44,
+    });
+    let retry = take(&mut e, "downloadFile");
+    assert_eq!(first["@extra"], retry["@extra"]);
+    assert_eq!(retry["file_id"], 7);
+}
+
+#[test]
+fn download_rejects_message_request_for_non_active_chat() {
+    let (mut e, hist) = opened();
+    let mut raw = message(1, 44);
+    raw["can_be_saved"] = json!(true);
+    raw["content"] = json!({"@type":"messageDocument","document":{"document":{
+        "id":7,"size":100,"local":{"can_be_downloaded":true}
+    }}});
+    page(&mut e, &hist, vec![raw]);
+    e.update(&chat(2, 10));
+    e.request(Request::Open(2));
+    let opened = e.take_requests();
+    assert!(opened.iter().any(|v| kind(v) == "openChat"));
+    assert!(e.messages.is_empty());
+
+    e.request(Request::Download {
+        chat: 2,
+        message: 44,
+    });
+
+    assert!(e.take_requests().is_empty());
+    assert!(e.messages.is_empty());
+}
+
+#[test]
 fn notification_option_is_explicit_and_fails_closed() {
     let (mut e, _) = opened();
     assert!(!e.notifications);

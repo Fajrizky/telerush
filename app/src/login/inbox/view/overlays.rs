@@ -950,18 +950,48 @@ impl Style {
                         400.0,
                         self.muted,
                     ),
+                    Transfer::Failed => {
+                        self.button_with_key("shared-file-retry", "Try again", true, move |s, _| {
+                            s.request(Request::Download {
+                                chat: id,
+                                message: msg_id,
+                            });
+                        })
+                    }
                     _ => self.copy("Unavailable", 12.0, 400.0, self.muted),
                 };
                 body = body.child(
                     row()
                         .w_full()
                         .gap(8.0)
+                        .flex_wrap()
                         .center_y()
                         .child(
-                            self.copy(attachment_summary(file), 13.0, 400.0, self.ink)
+                            col()
                                 .grow(1.0)
                                 .shrink()
-                                .wrap(),
+                                .gap(2.0)
+                                .child(
+                                    self.copy(attachment_summary(file), 13.0, 400.0, self.ink)
+                                        .wrap_anywhere()
+                                        .shrink(),
+                                )
+                                .child(if file.status == Transfer::Failed {
+                                    self.copy(
+                                        "Download failed. Try again.",
+                                        12.0,
+                                        400.0,
+                                        self.muted,
+                                    )
+                                    .wrap_anywhere()
+                                    .shrink()
+                                } else if file.status == Transfer::Saved {
+                                    self.copy("Saved to Downloads.", 12.0, 400.0, self.muted)
+                                        .wrap_anywhere()
+                                        .shrink()
+                                } else {
+                                    self.copy("", 12.0, 400.0, self.muted)
+                                }),
                         )
                         .child(action),
                 );
