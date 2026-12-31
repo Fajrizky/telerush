@@ -283,7 +283,7 @@ pub(super) type TransferUpdate = (
 
 impl Transfers {
     pub(super) fn download(&mut self, a: &Attachment) -> Result<Value, &'static str> {
-        if a.status != Transfer::Available
+        if !matches!(a.status, Transfer::Available | Transfer::Failed)
             || a.file_id <= 0
             || !(1..=LIMIT).contains(&a.size)
             || !self.pending.insert(a.file_id)
@@ -321,7 +321,11 @@ impl Transfers {
             return None;
         }
         let complete = file["local"]["is_downloading_completed"] == true;
-        if !reply && !complete && size(file).is_none_or(|n| n <= LIMIT) {
+        if !reply
+            && !complete
+            && file["local"]["is_downloading_active"] != false
+            && size(file).is_none_or(|n| n <= LIMIT)
+        {
             // The synchronous reply is definitive even if a stale update says inactive.
             let progress = file["local"]["downloaded_size"]
                 .as_u64()
@@ -342,7 +346,9 @@ impl Transfers {
                 None,
             ));
         }
-        if complete && file["@type"] == "file" && file_id(file) == Some(id) {
+        if v["@type"] == "error" {
+            Some((id, Transfer::Failed, None, Some(FAILED), None))
+        } else if complete && file["@type"] == "file" && file_id(file) == Some(id) {
             if let Some(dest) = save(file) {
                 Some((
                     id,
@@ -352,10 +358,10 @@ impl Transfers {
                     Some(dest),
                 ))
             } else {
-                Some((id, Transfer::Available, None, Some(FAILED), None))
+                Some((id, Transfer::Failed, None, Some(FAILED), None))
             }
         } else {
-            Some((id, Transfer::Available, None, Some(FAILED), None))
+            Some((id, Transfer::Failed, None, Some(FAILED), None))
         }
     }
 }

@@ -531,21 +531,40 @@ impl Style {
                         self.muted,
                     )
                     .key("transfer"),
+                Transfer::Failed => col()
+                    .key("transfer")
+                    .gap(4.0)
+                    .child(
+                        self.copy("Download failed. Try again.", 13.0, 400.0, self.muted)
+                            .wrap_anywhere()
+                            .shrink(),
+                    )
+                    .child(self.button_with_key(
+                        "retry-download",
+                        "Try again",
+                        true,
+                        move |s, _| s.request(Request::Download { chat, message: id }),
+                    )),
                 Transfer::Saved => {
-                    let mut saved_actions =
-                        row()
-                            .gap(6.0)
-                            .flex_wrap()
-                            .center_y()
-                            .child(self.icon_button(
-                                format!("view-{chat}-{id}"),
-                                "View attachment",
-                                IconKind::View,
-                                false,
-                                false,
-                                true,
-                                move |s, tx| s.open_viewer(chat, id, tx),
-                            ));
+                    let mut saved_actions = row()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(
+                            self.copy("Saved to Downloads.", 13.0, 400.0, self.muted)
+                                .key("transfer")
+                                .wrap_anywhere()
+                                .shrink(),
+                        )
+                        .child(self.icon_button(
+                            format!("view-{chat}-{id}"),
+                            "View attachment",
+                            IconKind::View,
+                            false,
+                            false,
+                            true,
+                            move |s, tx| s.open_viewer(chat, id, tx),
+                        ));
                     if let Some(saved_path) = file.saved_path.clone()
                         && is_safe_download_path(&saved_path)
                     {

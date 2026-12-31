@@ -737,7 +737,7 @@ impl Engine {
                 }
             }
             Request::Download { chat, message } => {
-                if !self.target(chat).is_some_and(|c| !c.protected) {
+                if self.active != Some(chat) || !self.target(chat).is_some_and(|c| !c.protected) {
                     self.warn("Download unavailable.");
                     return;
                 }
